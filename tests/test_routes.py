@@ -134,6 +134,43 @@ class RouteTests(unittest.TestCase):
             self.ns["time"].time = real
         self.assertEqual([g["source"] for g in d["groups"]], ["system:connections"])
 
+    def test_phone_levels_are_kept_beside_the_routes(self):
+        """What buzzes the owner's phone per source (wizard-os issue 1197): all, needs or none, synced on the box."""
+        code, d = self.call("GET", "api/routes")
+        self.assertEqual(d["phone"], {})
+        self.assertEqual(d["phone_levels"], ["all", "needs", "none"])
+        code, d = self.call("POST", "api/routes", {"phone": {"chats": "needs", "messenger": "all"}})
+        self.assertEqual(code, 200)
+        self.assertEqual(d["phone"], {"chats": "needs", "messenger": "all"})
+        self.assertEqual(d["routes"], {}, "the routes stay as they were")
+        self.assertFalse(self.call("GET", "api/routes")[1]["saved"], "a phone level alone is not a routes choice")
+        # one source at a time: another device's change keeps this one
+        code, d = self.call("POST", "api/routes", {"phone": {"wizard-calendar": "none"}})
+        self.assertEqual(d["phone"], {"chats": "needs", "messenger": "all", "wizard-calendar": "none"})
+        code, d = self.call("POST", "api/routes", {"routes": {"messenger": "badge"}})
+        self.assertEqual(d["phone"]["messenger"], "all", "a routes change keeps the phone levels")
+        again = load(self.ns["STATE_FILE"])["inbox_routes"]()
+        self.assertEqual(again["phone"], {"chats": "needs", "messenger": "all", "wizard-calendar": "none"})
+        self.assertEqual(again["routes"], {"messenger": "badge"})
+        for bad in ({"chats": "loud"}, {"Bad Id": "all"}, {}, ["chats"], {"system:app-updates": "all"}):
+            code, _ = self.call("POST", "api/routes", {"phone": bad})
+            self.assertEqual(code, 400, bad)
+        code, _ = self.call("POST", "api/routes", {"routes": {"notifications": "off"}, "phone": {"chats": "all"}})
+        self.assertEqual(code, 400, "a mixed change is refused whole")
+        self.assertEqual(self.call("GET", "api/routes")[1]["phone"]["chats"], "needs", "nothing written")
+        # a hand-edited file is cleaned on read
+        Path(self.ns["ROUTES_FILE"]).write_text(json.dumps({"routes": {}, "phone": {"chats": "loud", "messenger": "none"}}))
+        self.assertEqual(self.ns["inbox_routes"]()["phone"], {"messenger": "none"})
+
+    def test_a_phone_level_never_moves_an_app_notification(self):
+        """The router's hook (an app leaving Chats clears its phone notes) runs for routes, never for a phone level."""
+        seen = []
+        self.ns["ROUTE_HOOKS"].append(seen.append)
+        self.call("POST", "api/routes", {"phone": {"messenger": "none"}})
+        self.assertEqual(seen, [])
+        self.call("POST", "api/routes", {"routes": {"messenger": "badge"}, "phone": {"messenger": "all"}})
+        self.assertEqual(seen, [{"messenger": "badge"}])
+
 
 if __name__ == "__main__":
     unittest.main()

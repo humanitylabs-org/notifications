@@ -45,6 +45,12 @@ Content-Type: application/json
 
 Moving an app out of Chats sends `clear` for its notifications and forgets their words.
 
+Phone levels (wizard-os issue 1197, shell switch `wizard/phone-notify-choice`, off by default): the same file also
+keeps what buzzes the owner's Android phone per source, `{"phone": {"<source>": "all"|"needs"|"none"}}`, where a
+source is `chats` (agent replies), `notifications` (the agent's own notes) or an app id. `GET /api/routes` returns it
+as `phone` (saved levels only) with `phone_levels`; `POST /api/routes` takes `phone`, `routes` or both, one source at a
+time. Only the Android app's own reader (below) reads it, and only while the owner's switch is on.
+
 ## For the phone: one stream, nothing lost
 
 ```
