@@ -380,12 +380,43 @@ def inbox_routes():
         if isinstance(raw, dict) and k in raw:
             saved[k] = "chats"
     return {"routes": saved, "defaults": dict(ROUTE_DEFAULTS), "names": ROUTE_NAMES, "report": REPORT_ROUTES,
+            "phone": _clean_phone(d.get("phone") if isinstance(d, dict) else None), "phone_levels": list(PHONE_LEVELS),
             "saved": bool(saved) or bool(isinstance(d, dict) and d.get("saved"))}
 
 
-def set_inbox_routes(changes):
-    """changes: {source id: chats|badge|daily|off}. Unknown ids, values or a Daily an app can't take are refused."""
-    if not isinstance(changes, dict) or not changes:
+# What buzzes the owner's phone, per source (wizard-os issue 1197, shell switch wizard/phone-notify-choice, off by
+# default): "all", "needs" (only what needs the owner) or "none". Sources: "chats" (agent replies), "notifications"
+# (the agent's own notes) or an app id. Kept beside the routes, so every device and the Android app's background reader
+# (it already reads api/routes on every pass) see the same choice. Only the Android app reads it, and only while the
+# owner's switch is on; a source with no saved level uses the phone's own default. Nothing else here reads it.
+PHONE_LEVELS = ("all", "needs", "none")
+
+
+def _clean_phone(d):
+    out = {}
+    if isinstance(d, dict):
+        for k, v in d.items():
+            if _source_app(k) and v in PHONE_LEVELS:
+                out[k] = v
+            if len(out) >= ROUTES_MAX:
+                break
+    return out
+
+
+def set_inbox_routes(changes, phone=None):
+    """changes: {source id: chats|badge|daily|off}. Unknown ids, values or a Daily an app can't take are refused.
+    phone: {source id: all|needs|none}, the phone levels (either may be left out, not both)."""
+    if phone is not None:
+        if not isinstance(phone, dict) or not phone:
+            raise ValueError("give phone as {source: all|needs|none}")
+        for k, v in phone.items():
+            if not _source_app(k):
+                raise ValueError("unknown source: %s" % str(k)[:70])
+            if v not in PHONE_LEVELS:
+                raise ValueError("phone must be all, needs or none")
+        if changes is None:
+            changes = {}
+    if not isinstance(changes, dict) or (not changes and not phone):
         raise ValueError("give routes as {source: chats|badge|daily|off}")
     for k, v in changes.items():
         if not _route_id(k):
@@ -399,15 +430,17 @@ def set_inbox_routes(changes):
         if k.startswith("report:") and v not in REPORT_TO:
             raise ValueError("a report section is in the Morning report or Off")
     with _lock:
-        cur = inbox_routes()["routes"]
+        now = inbox_routes()
+        cur, levels = now["routes"], now["phone"]
         cur.update(changes)
-        if len(cur) > ROUTES_MAX:
+        levels.update(phone or {})
+        if len(cur) > ROUTES_MAX or len(levels) > ROUTES_MAX:
             raise ValueError("too many sources")
         folder = os.path.dirname(ROUTES_FILE) or "."
         fd, tmp = tempfile.mkstemp(prefix=".routes-", suffix=".tmp", dir=folder)
         try:
             with os.fdopen(fd, "w") as f:
-                json.dump({"routes": cur, "saved": True}, f)
+                json.dump({"routes": cur, "phone": levels, "saved": bool(cur) or now["saved"]}, f)
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(tmp, 0o666)
@@ -418,12 +451,12 @@ def set_inbox_routes(changes):
             except OSError:
                 pass
             raise
-    for hook in ROUTE_HOOKS:
+    for hook in ROUTE_HOOKS if changes else ():
         try:
             hook(changes)
         except Exception as e:   # the choice is saved; a hook never undoes it
             print("route hook error: %s: %s" % (type(e).__name__, e), flush=True)
-    return {"ok": True, "routes": cur, "defaults": dict(ROUTE_DEFAULTS), "saved": True}
+    return {"ok": True, "routes": cur, "defaults": dict(ROUTE_DEFAULTS), "phone": levels, "saved": True}
 
 
 def system_kind(it):
@@ -604,7 +637,8 @@ def inbox_route(method, path, query, headers, body):
     if method == "GET" and sub == "api/routes":
         return _json(200, inbox_routes())
     if method == "POST" and sub == "api/routes":
-        # JSON only and small: { "routes": { "<source>": "chats"|"badge"|"daily"|"off" } }.
+        # JSON only and small: { "routes": { "<source>": "chats"|"badge"|"daily"|"off" },
+        #                         "phone": { "<source>": "all"|"needs"|"none" } } (either one, or both).
         if not headers.get("content-type", "").startswith("application/json"):
             return _json(415, {"error": "send application/json"})
         if len(body or b"") > SOURCES_MAX_BODY * 4:
@@ -614,7 +648,9 @@ def inbox_route(method, path, query, headers, body):
         except ValueError:
             return _json(400, {"error": "bad json"})
         try:
-            return _json(200, set_inbox_routes(d.get("routes") if isinstance(d, dict) else None))
+            if not isinstance(d, dict):
+                return _json(400, {"error": "send an object"})
+            return _json(200, set_inbox_routes(d.get("routes"), phone=d.get("phone")))
         except ValueError as e:
             return _json(400, {"error": str(e)})
     if method == "GET" and sub == "api/daily":
