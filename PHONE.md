@@ -77,8 +77,13 @@ more connection open (wizard-ux issue 1618):
 GET /notifications/api/phone/inbox        (text/event-stream)
 event: hello   data: {"type":"hello","v":1}                         read once now
 event: inbox   data: {"type":"inbox","id":"<item id>","time":<s>}   a new item: read once now
-: ping                                                               every 50 s while quiet (PHONE_INBOX_PING_S)
+: ping                                                               while quiet: every ?ping= s (20-300), else 50 s
 ```
+
+- `?ping=<seconds>` (wizard-ux issue 2333): how often the phone wants a ping on a quiet line. The Android app asks for
+  240 s and gives up after 720 s, and redials itself when its network changes; each ping wakes the phone's radio, so
+  50 s cost about 72 wake-ups an hour. Without it (Phone 0.10.105 and older, which wait 150 s) the box pings every
+  `PHONE_INBOX_PING_S` (50) s.
 
 - It follows ntfy's own live subscription of the inbox topics (`INBOX_TOPICS`), so an item is told the moment it is
   published; after the box loses ntfy for a moment it asks ntfy for everything since the last item it saw.

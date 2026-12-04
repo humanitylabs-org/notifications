@@ -391,6 +391,25 @@ class InboxPushTests(StreamTests):
         self.assertEqual(r.status, 403, "another app's container may never listen")
         c.close()
 
+    def test_the_phone_picks_how_often_a_quiet_line_pings(self):
+        """wizard-ux issue 2333: a phone that asks for a longer ping gets it (radio wake-ups); one that doesn't keeps 50 s."""
+        f = self.ns["inbox_ping_s"]
+        self.assertEqual(f("/notifications/api/phone/inbox?ping=240"), 240)
+        self.assertEqual(f("/notifications/api/phone/inbox"), 50, "older phones (150 s timeout) keep the 50 s ping")
+        self.assertEqual(f("/notifications/api/phone/inbox?ping=3600"), 300, "never longer than 5 minutes")
+        self.assertEqual(f("/notifications/api/phone/inbox?ping=1"), 20, "never a busy line")
+        for bad in ("abc", "nan", "-5", "0", ""):
+            self.assertEqual(f("/notifications/api/phone/inbox?ping=" + bad), 50, bad)
+        # On the real line: the asked ping, not the default.
+        self.ns["PHONE_INBOX_PING_S"] = 30
+        self.ns["PHONE_INBOX_PING_MIN_S"] = 0.1
+        c, r = self.open("?ping=0.3")
+        self.read_event(r)
+        t0 = time.time()
+        self.assertEqual(r.fp.readline(), b": ping\n")
+        self.assertLess(time.time() - t0, 5, "pinged at the asked 0.3 s, not the 30 s default")
+        c.close()
+
     def test_phone_info_names_the_inbox_stream(self):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         c.request("GET", "/notifications/api/phone")
