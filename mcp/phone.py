@@ -375,6 +375,25 @@ async def phone_stream(reader, writer, method, target, rest):
 # Same readers as the phone stream: through Tailscale Serve with a user identity, never another app's container.
 PHONE_INBOX = INBOX + "api/phone/inbox"
 PHONE_INBOX_PING_S = float(os.environ.get("PHONE_INBOX_PING_S", "50") or 50)
+# wizard-ux issue 2333: a ping every 50 s woke the phone's radio about 72 times an hour, screen off included, only to say
+# the line lives. A phone that can wait longer says so (`?ping=240`, read timeout 3x that, and it redials itself when
+# its network changes); the line already runs in the owner's Tailscale tunnel, which keeps its own path open. Phones
+# that don't ask (Phone 0.10.105 and older wait 150 s) keep the 50 s ping.
+PHONE_INBOX_PING_MIN_S = 20.0
+PHONE_INBOX_PING_MAX_S = 300.0
+
+
+def inbox_ping_s(target):
+    """Seconds between pings on a quiet inbox line: what the phone asked for (?ping=, kept within 20-300 s), else the
+    default every older phone was built for."""
+    asked = (urllib.parse.parse_qs(target.partition("?")[2]).get("ping") or [""])[0]
+    try:
+        v = float(asked)
+    except ValueError:
+        return PHONE_INBOX_PING_S
+    if v != v or v <= 0:
+        return PHONE_INBOX_PING_S
+    return min(max(v, PHONE_INBOX_PING_MIN_S), PHONE_INBOX_PING_MAX_S)
 PHONE_INBOX_IDLE_S = 150          # ntfy sends a keepalive every 45 s: silence this long means the line is dead
 _inbox_waiters = []               # asyncio.Queue of each open inbox stream
 _inbox_follow = []                # the one task following ntfy while any phone listens
@@ -442,6 +461,7 @@ async def phone_inbox_stream(reader, writer, method, target, rest):
         return await respond(writer, 405, {"error": "use GET"})
     if not await asyncio.to_thread(phone_reader_ok, headers):
         return await respond(writer, 403, {"error": "open it from the owner's own device"})
+    ping_s = inbox_ping_s(target)
     q = asyncio.Queue()
     _inbox_waiters.append(q)
     while len(_inbox_waiters) > PHONE_STREAMS_MAX:      # a phone that reconnects never leaves a ghost behind
@@ -456,7 +476,7 @@ async def phone_inbox_stream(reader, writer, method, target, rest):
         await writer.drain()
         while not gone.done():
             get = asyncio.ensure_future(q.get())
-            done, _ = await asyncio.wait([get, gone], timeout=PHONE_INBOX_PING_S, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait([get, gone], timeout=ping_s, return_when=asyncio.FIRST_COMPLETED)
             if get not in done:
                 get.cancel()
                 if not done:
