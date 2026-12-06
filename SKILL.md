@@ -15,7 +15,7 @@ The Notifications app is the owner's own notification server on this box. What y
 
 ## Scheduled jobs
 
-The app forwards the agent's scheduled-job (cron) results to the inbox by itself once its "Hermes scheduled jobs folder" setting points at the agent's cron folder (for example `/home/<user>/.hermes/cron`). Silent runs post nothing; an unchanged failure alerts once, then once a day; a changed error or a failure after a success alerts at once. Jobs named in "Jobs to keep quiet when they succeed" post only their failures. "Which app each job is about" (`job=app` pairs) lists a job's results under that app instead of under the agent. Don't `notify` again for a job result the relay already posted.
+The app forwards the agent's scheduled-job (cron) results to the inbox by itself once its "Hermes scheduled jobs folder" setting points at the agent's cron folder (for example `/home/<user>/.hermes/cron`). Silent runs post nothing; an unchanged failure alerts once, then once a day; a changed error or a failure after a success alerts at once. Jobs named in "Jobs to keep quiet when they succeed" post only their failures. "Which app each job is about" (`job=app` pairs) lists a job's results under that app instead of under the agent. Don't `notify` again for a job result the relay already posted. A scheduled job that calls `notify` itself needs no `[SILENT]` reply: the relay sees that run already told the owner and does not post its final reply too.
 
 ## When to notify
 

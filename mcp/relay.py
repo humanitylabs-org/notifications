@@ -25,6 +25,13 @@
 # (APP_TAG), so the inbox files them under that app (its name, its mark, its own Chats / Badge / Off choice) instead
 # of the agent's catch-all group. Unlisted jobs are the agent's own. A shell without that app installed shows them as
 # the agent's again, so naming an app that is not installed yet is harmless.
+#
+# A run that already told the owner with `notify` is not posted again (issue 39): the agent's wizard-os Hermes
+# plugin (wizard-agent-service hermes-plugin/wizard-os/cron_notified.py) notes each notify call that a scheduled
+# run made, by that run's own job id, in <cron>/wizard-notified/<job id>.jsonl. A success reply of a job with a
+# note made during that run (after the job's previous run ended, before this one's file) is left out; its
+# notification already said it. Failures, script-only runs and every run without such a note post as before, and
+# notifications from chats or apps never write a note, so they can never silence a run.
 import hashlib
 import re
 
@@ -160,6 +167,37 @@ def cron_summarize(text, job=None):
     return failed, body
 
 
+NOTIFIED_DIR = "wizard-notified"
+
+
+def _notified_at(cron_dir, job):
+    """Times (epoch s) at which a scheduled run of this job called notify, from the agent's plugin notes."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", job or ""):
+        return []
+    try:
+        with open(os.path.join(cron_dir, NOTIFIED_DIR, job + ".jsonl"), errors="replace") as f:
+            lines = f.read().splitlines()[-500:]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(float(json.loads(line)["at"]))
+        except (ValueError, KeyError, TypeError):
+            pass
+    return out
+
+
+def run_notified(cron_dir, job, mt, other_mtimes, notes=None):
+    """True when the run whose output file has mtime `mt` called notify itself. A job never runs alongside itself,
+    so that run lies between its previous output file (or a day back) and its own file."""
+    notes = _notified_at(cron_dir, job) if notes is None else notes
+    if not notes:
+        return False
+    prev = max([m for m in other_mtimes if m < mt - 1] or [mt - 86400])
+    return any(prev < at <= mt + 2 for at in notes)
+
+
 def cron_failure_policy(job, body, failed, alerts, now):
     """(suppress, receipt). Exact-body repeats are quiet for 24 hours; anything else alerts."""
     if not failed:
@@ -210,6 +248,9 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
                             files.append((os.stat(p).st_mtime, job, fn, p))
                         except OSError:
                             pass
+        mtimes = {}
+        for mt, job, fn, p in files:
+            mtimes.setdefault(job, []).append(mt)
         sent = skipped = 0
         for mt, job, fn, p in sorted(files):
             key = job + "/" + fn
@@ -255,6 +296,11 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
                 continue
             if not failed and (job.lower() in CRON_QUIET or str(name).strip().lower() in CRON_QUIET):
                 quiet_days.setdefault(fn[:10], key)
+                skipped += 1
+                done.add(key)
+                continue
+            if not failed and not responder and run_notified(cron_dir, job, mt, mtimes.get(job, [])):
+                print("cron relay: %s already told the owner with notify; its reply is not posted again" % key, flush=True)
                 skipped += 1
                 done.add(key)
                 continue
