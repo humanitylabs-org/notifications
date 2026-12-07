@@ -19,7 +19,8 @@ jobs:
         with:
           node-version: '22'
       - name: Floating panels are opaque (real Chromium, issue 42)
+        # The runner's own Google Chrome: Playwright ships no Chromium build for this runner's Ubuntu.
         run: |
-          npm install --no-save --prefix "$RUNNER_TEMP/pw" playwright@1.55.1
-          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
-          PLAYWRIGHT_MODULE="$RUNNER_TEMP/pw/node_modules/playwright" node tests/opaque_panels_browser.cjs
+          npm install --no-save --prefix "$RUNNER_TEMP/pw" playwright-core@1.55.1
+          CHROME="$(command -v google-chrome || command -v chromium || command -v chromium-browser)" \
+            PLAYWRIGHT_MODULE="$RUNNER_TEMP/pw/node_modules/playwright-core" node tests/opaque_panels_browser.cjs

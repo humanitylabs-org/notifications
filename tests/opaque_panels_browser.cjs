@@ -9,7 +9,7 @@
 // through the page): the page may go see-through, the panels may not.
 // Grayscale text antialiasing (--disable-lcd-text): Chromium's LCD antialiasing colours glyph edges by what it
 // thinks is behind the layer, which would differ without anything showing through.
-// Env: PLAYWRIGHT_MODULE (default 'playwright'). Run: node tests/opaque_panels_browser.cjs
+// Env: PLAYWRIGHT_MODULE (default 'playwright'), CHROME (optional browser binary, e.g. the CI runner's Google Chrome). Run: node tests/opaque_panels_browser.cjs
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -37,7 +37,7 @@ const html = c => `<!doctype html><html ${root(c)}><head><style>${css}\n${c.page
 <div id="viewer" role="dialog"${c.panel === '#viewer' ? '' : ' hidden'}><button type="button" id="viewer-close">Close</button></div></div></body></html>`;
 
 (async () => {
-  const browser = await chromium.launch({headless: true, args: ['--no-sandbox', '--disable-lcd-text', '--force-color-profile=srgb']});
+  const browser = await chromium.launch({headless: true, executablePath: process.env.CHROME || undefined, args: ['--no-sandbox', '--disable-lcd-text', '--force-color-profile=srgb']});
   const page = await browser.newPage({viewport: {width: 412, height: 800}, deviceScaleFactor: 1});
   const cases = [];
   for (const panel of ['#options', '#viewer']) {
