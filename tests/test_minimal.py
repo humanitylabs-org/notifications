@@ -39,6 +39,21 @@ class MinimalInboxTests(unittest.TestCase):
                        "new Set(['obsidian', 'obsidian-light', 'landscapes', 'landscapes-light'])", 'innerWidth < 768']:
             self.assertIn(needle, source)
         self.assertNotIn('setTimeout(', source.split('const strip')[1].split('window.__ntStrip')[0])
+    def test_served_minimal_assets_equal_the_sources(self):
+        # Issue 42: a box serves the minimal view from mcp/minimal_assets.py; it must be main's web/minimal bytes
+        # (run python3 mcp/embed_minimal.py after editing web/minimal).
+        ns = {}; exec((ROOT/'mcp/minimal_assets.py').read_text(), ns)
+        web = ROOT/'web/minimal'
+        for served, source in [('minimal.css', 'styles.css'), ('minimal-kit.css', 'wizard-ui.css'), ('minimal.js', 'inbox.js'),
+                               ('minimal-render.js', 'render.js'), ('minimal-boot.js', 'boot.js')]:
+            self.assertEqual(ns['MINIMAL_ASSETS'][served][1], (web/source).read_text(), served + ' is stale: run mcp/embed_minimal.py')
+    def test_floating_panels_have_their_own_solid_colour(self):
+        # Issue 42: the page may be transparent when hosted; the options menu and picture viewer never are.
+        css = (ROOT/'web/minimal/styles.css').read_text()
+        self.assertIn('--nt-panel: var(--wz-panel, var(--wz-base, var(--canvas)));', css)
+        for sel in ('.nt-options {', '#viewer {'):
+            rule = css.split('\n' + sel, 1)[1].split('}', 1)[0]
+            self.assertIn('background: var(--nt-panel);', rule, sel)
     def test_mark_unread_never_wraps(self):
         css = (ROOT/'web/minimal/styles.css').read_text()
         self.assertIn('.act span { max-width: 100%; white-space: nowrap;', css)
