@@ -199,9 +199,34 @@ def set_switch(switch_id, on=None, vote=False):
 _SW_LOCAL = {"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"}
 
 
+def _gateway():
+    """This container's default gateway: where the host's own requests (Tailscale Serve, the published port) come from."""
+    try:
+        with open("/proc/net/route") as f:
+            for line in f.read().splitlines()[1:]:
+                p = line.split()
+                if len(p) > 2 and p[1] == "00000000" and p[2] != "00000000":
+                    return socket.inet_ntoa(struct.pack("<L", int(p[2], 16)))
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def _container_peer(ip):
+    """True when a request comes from another container on the box (phone.py's peer_name names it). The host's own
+    address can resolve to the host's name too, so a peer named like the gateway is the host, not a container."""
+    name = peer_name(ip) if ip and "peer_name" in globals() else ""
+    if not name:
+        return False
+    gw = _gateway()
+    return not gw or name != peer_name(gw)
+
+
 def _sw_owner(headers, write):
     """The owner's own browser through the box's Tailscale Serve (or the App Manager calling as it), never a bearer,
     an agent grant or a box-local host."""
+    if _container_peer(headers.get(":peer", "")):
+        return False                     # another app's container on the box can send any header it likes
     site = (headers.get("sec-fetch-site") or "").lower()
     page_read = not write and site == "same-origin"
     if headers.get("authorization") or headers.get("x-wizard-grant") or (headers.get("x-wizard-switch") != "1" and not page_read):
@@ -327,7 +352,7 @@ def _prune_marks(st, now):
         if _app_id(k):
             if now - float(v.get("at") or 0) < APP_KEEP:
                 out[k] = v
-        elif k in live:
+        elif k in live or _store_mark(k):
             v.pop("gone", None)
             out[k] = v
         else:
@@ -339,6 +364,12 @@ def _prune_marks(st, now):
                 v["gone"] = gone
                 out[k] = v
     return out
+
+
+def _store_mark(k):
+    """A mark on a readable-inbox store row (issue 45) is kept whatever the switch says: those rows are not in ntfy,
+    and turning the switch off for a while must not cost them their read and archived state."""
+    return k.startswith("r-") and os.path.exists(os.environ.get("READABLE_DB") or os.path.join(os.path.dirname(STATE_FILE) or ".", "readable.sqlite3"))
 
 
 def inbox_mark(ids, at=None, **marks):

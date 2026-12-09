@@ -105,6 +105,10 @@ class ReadableTests(unittest.TestCase):
         status, _, body = self.ns["readable_health"]("GET", "/v1/readable/health", "", {}, b"")
         self.assertEqual((status, json.loads(body)["pending"]), (200, 1))
         self.ns["router_rewrite"] = verdict("fyi", title="Report ready")
+        with self.ns["readable_db"]() as db:
+            retry_at = db.execute("SELECT retry_at FROM updates").fetchone()[0]
+        self.assertTrue(time.time() + 290 < retry_at < time.time() + 310)    # first retry after five minutes
+        self.assertEqual(self.ns["_retry_delay"](time.time() - 10 * 86400), 6 * 3600)   # an old backlog: every 6 h
         self.assertEqual(self.ns["readable_retry_once"](now=time.time() + 400), 1)
         self.assertEqual(json.loads(self.ns["readable_health"]("GET", "", "", {}, b"")[2])["pending"], 0)
         items = self.ns["inbox_items"]()["items"]
@@ -192,9 +196,13 @@ class ReadableTests(unittest.TestCase):
         d = self.ns["inbox_items"]()
         self.assertEqual(d["counts"]["unread"], 4)
         self.assertTrue(json.loads((self.data / "inbox.json").read_text())["r-note1"]["read"])
-        # The same store with the switch off: the release shows only ntfy, as before.
+        # The same store with the switch off: the release shows only ntfy, as before, and the store's marks survive
+        # pruning (a mark made with the switch off would otherwise drop them three days later).
         self.ns["set_switch"]("readable-inbox", on=False)
         self.assertEqual(len(self.ns["inbox_items"]()["items"]), 1)
+        self.ns["inbox_mark"](["pushed1"], read=True)
+        later = self.ns["_prune_marks"](json.loads((self.data / "inbox.json").read_text()), time.time() + 5 * 86400)
+        self.assertTrue(later["r-note1"]["read"])
 
     def test_failures_setting_file(self):
         cron = self.data / "cron"
@@ -239,6 +247,13 @@ class ReadableTests(unittest.TestCase):
         self.assertEqual(route("POST", dict(owner, host="127.0.0.1:8790", origin="http://127.0.0.1:8790"), body)[0], 403)
         self.assertEqual(route("POST", {k: v for k, v in owner.items() if k != "tailscale-user-login"}, body)[0], 403)
         self.assertEqual(route("POST", dict(owner, authorization="Bearer x"), body)[0], 403)
+        names = {"172.18.0.9": "other-app.wizard-link-x--notifications", "172.18.0.1": "boxhost", "10.0.0.5": "boxhost"}
+        self.ns["peer_name"] = lambda ip: names.get(ip, "")
+        self.ns["_gateway"] = lambda: "172.18.0.1"
+        self.assertEqual(route("POST", dict(owner, **{":peer": "172.18.0.9"}), body)[0], 403)   # forged by a container
+        self.assertTrue(self.ns["_container_peer"]("172.18.0.9"))
+        self.assertFalse(self.ns["_container_peer"]("10.0.0.5"))        # the host under its own name
+        self.assertFalse(self.ns["_container_peer"]("172.18.0.1"))
         self.assertEqual(route("POST", owner, json.dumps({"id": "nope", "on": True}).encode())[0], 404)
         status, _, out = route("POST", owner, body)
         self.assertEqual(status, 200)
