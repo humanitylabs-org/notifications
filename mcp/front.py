@@ -1,7 +1,7 @@
 """Wizard MCP front: serves this app's MCP tools at /mcp and passes every other request,
 byte for byte, to the app behind it (HTTP, streaming and WebSockets alike).
 Stdlib only, so it runs on a stock python image with no build step.
-Runs from the app's source files (mcp/run.py joins front, tools, assets, relay and phone)."""
+Runs from the app's source files (mcp/run.py joins front, tools, assets, relay, phone and readable)."""
 import asyncio
 import contextvars
 import base64
@@ -25,6 +25,7 @@ MAX_HEAD = 65536
 MAX_BODY = 1 << 20
 TOOLS = {}
 ROUTES = {}  # path prefix -> fn(method, path, query, headers, body) -> (status, content_type, bytes); app pages and APIs
+PUBLISH = []  # fn(method, path) -> route fn or None: a part may take over ntfy publishing (readable inbox, issue 45)
 STREAMS = {}  # exact path -> async fn(reader, writer, method, target, rest): a response that stays open (event streams)
 REQUEST = contextvars.ContextVar("request", default={})  # headers of the current /mcp call
 
@@ -242,6 +243,10 @@ async def handle(reader, writer):
         return await respond(writer, 403, {"error": "cross-site requests are refused"})
     if path == MCP_PATH:
         return await mcp(reader, writer, parts[0], rest)
+    for hook in PUBLISH:
+        fn = hook(parts[0], path)
+        if fn:
+            return await serve_route(reader, writer, fn, parts[0], parts[1], rest)
     if not UP_HOST:
         return await respond(writer, 404, {"error": "not found"})
     try:

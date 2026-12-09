@@ -68,7 +68,7 @@ class MinimalInboxTests(unittest.TestCase):
         self.assertIn('  package: source\n', (ROOT/'wizard.md').read_text())
     def test_runner_loads_every_part(self):
         ns = {}; exec((ROOT/'mcp/run.py').read_text(), {'__name__': 'runner', '__file__': str(ROOT/'mcp/run.py')}, ns)
-        self.assertEqual(ns['PARTS'], ('front.py', 'tools.py', 'minimal_assets.py', 'relay.py', 'phone.py'))
+        self.assertEqual(ns['PARTS'], ('front.py', 'tools.py', 'minimal_assets.py', 'relay.py', 'phone.py', 'readable.py'))
         for name in ns['PARTS']:
             self.assertTrue((ROOT/'mcp'/name).is_file(), name)
         src = '\n\n'.join((ROOT/'mcp'/n).read_text() for n in ns['PARTS'])

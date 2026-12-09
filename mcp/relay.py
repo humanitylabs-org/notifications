@@ -209,8 +209,20 @@ def cron_failure_policy(job, body, failed, alerts, now):
     return suppress, {"digest": digest, "sent_at": now}
 
 
+def _failures_off(state_path):
+    """Readable inbox (switch notifications:readable-inbox): with CRON_FAILURES left at auto, the box-local
+    cron-relay-settings.json {"failures": "off"} (beside the relay state) means the agent's own recovery lane owns failed
+    runs, so the relay posts none of them; warning-sign alerts written for the owner still post."""
+    if CRON_FAILURES not in ("", "auto", "default") or not switch_on(READABLE_SWITCH):
+        return False
+    v = _read_json(os.path.join(os.path.dirname(state_path) or ".", "cron-relay-settings.json"), {}).get("failures", "")
+    return str(v).strip().lower() in ("off", "0", "false", "no", "agent")
+
+
 def _cron_post(title, message, priority, tags):
     payload = {"topic": CRON_TOPIC, "title": title[:250], "message": message[:3800], "priority": priority, "tags": tags}
+    if switch_on(READABLE_SWITCH):
+        return readable_accept(payload)          # plain words; only "needs you" reaches the phone (issue 45)
     status, _ = http("POST", "/", json.dumps(payload).encode(), {"Content-Type": "application/json"}, timeout=20)
     return status == 200
 
@@ -235,6 +247,7 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
         since = float(st.get("since", 0))
         names = _job_names(cron_dir)
         to_agent = _route_to_agent(cron_dir)
+        failures_off = _failures_off(state_path)
         failures_path = os.path.join(os.path.dirname(state_path) or ".", "cron-failures.json")
         open_f = _read_json(failures_path, {}) if to_agent else {}
         files = []
@@ -276,6 +289,10 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
                 continue
             failed, body = s
             name = names.get(job) or (re.search(r"^# Cron Job: (.+)", raw, re.M) or [0, job])[1]
+            if failed and failures_off and not body.startswith(("\u26a0", "\U0001f6a8")):
+                skipped += 1                       # the recovery lane owns it; the owner hears only its outcome
+                done.add(key)
+                continue
             if to_agent and not _is_responder(job, name):
                 if failed:                             # the agent's job: queue it, tell the owner nothing
                     o = open_f.get(job) or {"first_seen": mt, "runs": 0}
