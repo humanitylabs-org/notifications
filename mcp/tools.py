@@ -65,6 +65,8 @@ def notify(message, title="", priority="default", link="", tags="", app=""):
         if not APP_ID_RX.fullmatch(app):
             raise ValueError("app is an app id like 'sniper'")
         payload["tags"] = payload.get("tags", []) + [APP_TAG + app]
+    if switch_on(READABLE_SWITCH):
+        return readable_notify(payload)          # readable inbox (issue 45): plain words, only "needs you" pushes
     status, raw = http("POST", "/", json.dumps(payload).encode(), {"Content-Type": "application/json"}, timeout=20)
     sent = json.loads(raw or b"{}")
     return {"sent": True, "id": sent.get("id"), "topic": TOPIC, "time": sent.get("time")}
@@ -122,6 +124,159 @@ def _save_state(d):
     os.replace(tmp, STATE_FILE)
 
 
+# ---- Feature switches (wizard.app-switches/1, wizard-os docs/APP_SWITCHES.md) ----
+# Every new feature ships behind one, off by default, kept on the box (switches.json beside the marks), served at
+# /notifications/api/switches for the Tracker's Try it and the App Manager's catalog. Owner only: X-Wizard-Switch: 1
+# plus the box's Tailscale Serve owner login (this app has no owner-proof key), never a box-local host or a bearer.
+READABLE_SWITCH = "readable-inbox"
+SWITCHES = [
+    {"id": READABLE_SWITCH, "name": "Readable inbox",
+     "description": "Every notification is rewritten in plain words and kept in the inbox; only what needs you buzzes "
+                    "your phone. A scheduled job's runs share one row.",
+     "default": False, "issues": ["humanitylabs-org/notifications#45"]},
+]
+SWITCHES_CONTRACT = "wizard.app-switches/1"
+_sw_lock = threading.Lock()
+
+
+def _sw_file():
+    return os.path.join(os.environ.get("WIZARD_SWITCHES_DIR") or os.path.dirname(STATE_FILE) or ".", "switches.json")
+
+
+def _sw_saved():
+    try:
+        with open(_sw_file()) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def switches_doc():
+    saved = _sw_saved()
+    tried = saved.get("_tried") if isinstance(saved.get("_tried"), dict) else {}
+    votes = saved.get("_votes") if isinstance(saved.get("_votes"), dict) else {}
+
+    def row(s):
+        on = saved[s["id"]] if isinstance(saved.get(s["id"]), bool) else bool(s.get("default"))
+        vote = votes.get(s["id"])
+        return dict(s, on=on, tried=tried.get(s["id"]) is True or (on and not s.get("default")),
+                    vote=vote if vote in ("up", "down") else None)
+    return {"contract": SWITCHES_CONTRACT, "switches": [row(s) for s in SWITCHES]}
+
+
+def switch_on(switch_id):
+    return next((s["on"] for s in switches_doc()["switches"] if s["id"] == switch_id), False)
+
+
+def set_switch(switch_id, on=None, vote=False):
+    """Save a flip (`on`) or a vote ('up', 'down' or None; False leaves it alone)."""
+    ids = {s["id"] for s in SWITCHES}
+    with _sw_lock:
+        old = _sw_saved()
+        saved = {k: v for k, v in old.items() if k in ids and isinstance(v, bool)}
+        tried = {k: True for k, v in (old.get("_tried") or {}).items() if k in ids and v is True}
+        votes = {k: v for k, v in (old.get("_votes") or {}).items() if k in ids and v in ("up", "down")}
+        if isinstance(on, bool):
+            saved[switch_id] = on
+            if on:
+                tried[switch_id] = True
+        if vote is None:
+            votes.pop(switch_id, None)
+        elif vote in ("up", "down"):
+            votes[switch_id] = vote
+        if tried:
+            saved["_tried"] = tried
+        if votes:
+            saved["_votes"] = votes
+        tmp = _sw_file() + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(saved, f)
+        os.replace(tmp, _sw_file())
+    return switches_doc()
+
+
+_SW_LOCAL = {"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"}
+
+
+def _gateway():
+    """This container's default gateway: where the host's own requests (Tailscale Serve, the published port) come from."""
+    try:
+        with open("/proc/net/route") as f:
+            for line in f.read().splitlines()[1:]:
+                p = line.split()
+                if len(p) > 2 and p[1] == "00000000" and p[2] != "00000000":
+                    return socket.inet_ntoa(struct.pack("<L", int(p[2], 16)))
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def _container_peer(ip):
+    """True when a request comes from another container on the box (phone.py's peer_name names it). The host's own
+    address can resolve to the host's name too, so a peer named like the gateway is the host, not a container."""
+    name = peer_name(ip) if ip and "peer_name" in globals() else ""
+    if not name:
+        return False
+    gw = _gateway()
+    return not gw or name != peer_name(gw)
+
+
+def _sw_owner(headers, write):
+    """The owner's own browser through the box's Tailscale Serve (or the App Manager calling as it), never a bearer,
+    an agent grant or a box-local host."""
+    if _container_peer(headers.get(":peer", "")):
+        return False                     # another app's container on the box can send any header it likes
+    site = (headers.get("sec-fetch-site") or "").lower()
+    page_read = not write and site == "same-origin"
+    if headers.get("authorization") or headers.get("x-wizard-grant") or (headers.get("x-wizard-switch") != "1" and not page_read):
+        return False
+    if (site or "same-origin") not in ("same-origin", "none"):
+        return False
+    host = (headers.get("host") or "").strip().lower()
+    name = host.split("]")[0] + "]" if host.startswith("[") else host.rsplit(":", 1)[0]
+    if not name or name in _SW_LOCAL or "." not in name:
+        return False
+    origin = headers.get("origin")
+    if origin and urllib.parse.urlsplit(origin).netloc.lower() != host:
+        return False
+    if write and not origin:
+        return False
+    login = (headers.get("tailscale-user-login") or "").strip().lower()
+    owners = {x.strip().lower() for x in (os.environ.get("WIZARD_OWNER_LOGINS") or PHONE_OWNER_LOGIN or "").split(",") if x.strip()}
+    return "@" in login and "," not in login and (not owners or login in owners)
+
+
+PHONE_OWNER_LOGIN = os.environ.get("PHONE_OWNER_LOGIN", "").strip().lower()
+
+
+def switches_route(method, headers, body):
+    if method in ("GET", "HEAD"):
+        if not _sw_owner(headers, False):
+            return _json(403, {"error": "Only this Wizard's owner can see these switches.", "code": "owner_only"})
+        return _json(200, switches_doc())
+    if method != "POST":
+        return _json(405, {"error": "use GET or POST"})
+    if not _sw_owner(headers, True):
+        return _json(403, {"error": "Only this Wizard's owner can change these switches.", "code": "owner_only"})
+    try:
+        if headers.get("content-type", "").split(";")[0].strip() != "application/json" or not 0 < len(body or b"") <= 4096:
+            raise ValueError
+        d = json.loads(body)
+        if not isinstance(d, dict) or not isinstance(d.get("id"), str) or set(d) not in ({"id", "on"}, {"id", "vote"}) \
+                or ("on" in d and not isinstance(d["on"], bool)) or ("vote" in d and d["vote"] not in ("up", "down", None)):
+            raise ValueError
+    except (ValueError, TypeError):
+        return _json(400, {"error": 'Send JSON {"id": "...", "on": true|false} or {"id": "...", "vote": "up"|"down"|null}',
+                           "code": "invalid_input"})
+    if d["id"] not in {s["id"] for s in SWITCHES}:
+        return _json(404, {"error": "No such switch", "code": "unknown_switch"})
+    try:
+        return _json(200, set_switch(d["id"], on=d.get("on"), vote=d["vote"] if "vote" in d else False))
+    except OSError:
+        return _json(500, {"error": "storage_failure"})
+
+
 def _messages(since="all"):
     out = []
     for t in TOPICS:
@@ -137,12 +292,15 @@ def _messages(since="all"):
                 # ntfy can stop a poll part-way with HTTP 200 and an error line (e.g. its daily bandwidth limit).
                 # A cut-off list is not the inbox: fail loudly instead of returning half of it.
                 raise RuntimeError("ntfy stopped the %s list part-way: %s" % (t.strip(), m.get("error") or m.get("http")))
+    if switch_on(READABLE_SWITCH):
+        out = readable_merge(out)                # the quiet rows live only in the readable store (issue 45)
     out.sort(key=lambda m: m.get("time", 0), reverse=True)
     return out
 
 
 def inbox_items(view="inbox", limit=200):
     st = _load_state()
+    readable = switch_on(READABLE_SWITCH)
     items = []
     for m in _messages():
         s = st.get(m["id"], {})
@@ -152,7 +310,11 @@ def inbox_items(view="inbox", limit=200):
               "source": "cron" if "cron" in tags else "agent",
               **({"from": item_app(tags)} if item_app(tags) else {}),
               "read": bool(s.get("read")), "flag": bool(s.get("flag")), "archived": bool(s.get("archived"))}
+        if readable:
+            it.update(details=m.get("details", ""), thread_title=m.get("thread_title", it["title"]))
         items.append(it)
+    if readable:
+        return readable_inbox(items, view, limit)   # one row per scheduled job, counted the same way
     counts = {"unread": sum(1 for i in items if not i["read"] and not i["archived"]),
               "needs": sum(1 for i in items if not i["read"] and not i["archived"] and i["priority"] >= 4),
               "flagged": sum(1 for i in items if i["flag"] and not i["archived"])}
@@ -190,7 +352,7 @@ def _prune_marks(st, now):
         if _app_id(k):
             if now - float(v.get("at") or 0) < APP_KEEP:
                 out[k] = v
-        elif k in live:
+        elif k in live or _store_mark(k):
             v.pop("gone", None)
             out[k] = v
         else:
@@ -204,12 +366,20 @@ def _prune_marks(st, now):
     return out
 
 
+def _store_mark(k):
+    """A mark on a readable-inbox store row (issue 45) is kept whatever the switch says: those rows are not in ntfy,
+    and turning the switch off for a while must not cost them their read and archived state."""
+    return k.startswith("r-") and os.path.exists(os.environ.get("READABLE_DB") or os.path.join(os.path.dirname(STATE_FILE) or ".", "readable.sqlite3"))
+
+
 def inbox_mark(ids, at=None, **marks):
     ids = [str(i)[:128] if _app_id(str(i)) else str(i)[:40] for i in (ids or [])][:500]
     keep = {k: bool(v) for k, v in marks.items() if k in ("read", "flag", "archived") and v is not None}
     if not ids or not keep:
         raise ValueError("give ids and at least one of read, flag, archived")
     at = at if isinstance(at, dict) else {}
+    if switch_on(READABLE_SWITCH):
+        ids = readable_expand_ids(ids, keep)[:2000]   # a job's row stands for all of its runs
     now = time.time()
     with _lock:
         st = _load_state()
@@ -522,6 +692,9 @@ def notifications_inbox(view="inbox", unread_only=False, limit=30):
     for i in items:
         i["time"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(i["time"]))
         i["message"] = i["message"][:600]
+        if "runs" in i:
+            i["runs"] = [{"id": r["id"], "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(r["time"])),
+                          "failed": r["priority"] >= 4, "read": r["read"]} for r in i["runs"][:20]]
     return {"counts": d["counts"], "items": items}
 
 
@@ -614,6 +787,8 @@ def inbox_route(method, path, query, headers, body):
             return _json(415, {"error": "send application/json"})
         d = json.loads(body or b"{}")
         return _json(200, inbox_mark(d.get("ids"), at=d.get("at"), read=d.get("read"), flag=d.get("flag"), archived=d.get("archived")))
+    if sub == "api/switches":
+        return switches_route(method, headers, body)
     if method == "GET" and sub == "api/marks":
         return _json(200, app_marks())
     if method == "GET" and sub == "api/sources":

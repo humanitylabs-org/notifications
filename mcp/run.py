@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PARTS = ("front.py", "tools.py", "minimal_assets.py", "relay.py", "phone.py")
+PARTS = ("front.py", "tools.py", "minimal_assets.py", "relay.py", "phone.py", "readable.py")
 
 
 def source():
