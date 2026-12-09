@@ -205,7 +205,7 @@ def fallback_excerpt(text, sentences):
 def _deliver_readable(uid, payload, result, push=True):
     """Publish a "needs you" rewrite to ntfy (the phone); anything else, or a late retry, stays a quiet store row."""
     if result["verdict"] != "needs_you" or not push:
-        return {"id": uid, "event": "message", "topic": "inbox", "priority": 4 if result["verdict"] == "needs_you" else 1,
+        return {"id": uid, "event": "message", "time": int(time.time()), "topic": "inbox", "priority": 4 if result["verdict"] == "needs_you" else 1,
                 "sent": False, "pushed": False, **result}
     clean = {"topic": payload.get("topic") or TOPIC, "title": result["title"], "message": result["body"], "priority": 4,
              "tags": payload.get("tags") or []}
