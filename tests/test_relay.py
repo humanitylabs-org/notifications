@@ -124,6 +124,8 @@ class RelayTests(unittest.TestCase):
         r = self.ns["plain_reason"]
         self.assertEqual(r("TimeoutError: job stalled"), "it took too long and was stopped")
         self.assertEqual(r("HTTP 401 Unauthorized"), "the AI service refused its sign-in")
+        self.assertEqual(r("AuthenticationError: auth failed"), "the AI service refused its sign-in")
+        self.assertEqual(r("written by the author"), "it stopped with an error")
         self.assertEqual(r("429 Too Many Requests"), "the AI service's usage limit was reached")
         self.assertEqual(r("OSError: [Errno 28] No space left on device"), "the disk is full")
         self.assertEqual(r("ValueError: bad lane"), "it stopped with an error")
@@ -225,7 +227,7 @@ class RelayTests(unittest.TestCase):
         self.responder_box()
         self.add("resp", "1.md", run_md(response="Needs you: add Codex credits. Failed to fix."), self.t0)
         self.add("resp", "2.md", run_md(status="error", error="provider down"), self.t0 + 60)
-        self.run_once(now=self.t0 + 3700)                 # its own crash posts too, once it persisted
+        self.run_once(now=self.t0 + 120)                  # its own crash posts at once, in plain words
         self.assertEqual([(p[0], p[2]) for p in self.posts], [("Failure responder", 4), ("Failed: Failure responder", 4)])
         self.assertEqual(self.openf(), {})
 

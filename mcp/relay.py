@@ -184,7 +184,7 @@ def engine_failed(text):
 
 _REASONS = (
     (r"timed? ?out|timeout|stalled|inactiv|took too long|deadline", "it took too long and was stopped"),
-    (r"\b(401|403)\b|unauthori[sz]ed|forbidden|api[ _-]?key|credential|sign[ -]?in|\\bauth", "the AI service refused its sign-in"),
+    (r"\b(401|403)\b|unauthori[sz]ed|forbidden|api[ _-]?key|credential|sign[ -]?in|\bauth(?!or)", "the AI service refused its sign-in"),
     (r"\b429\b|rate[ _-]?limit|quota|usage limit|too many requests|insufficient[ _]credit|billing", "the AI service's usage limit was reached"),
     (r"no space|disk full|enospc|out of disk", "the disk is full"),
     (r"permission denied|eacces|not permitted", "it wasn't allowed to open something it needs"),
@@ -222,7 +222,8 @@ def _release_held(held, post, now):
         if posted:
             if not (float(h.get("last_seen", 0)) > posted and now - posted >= 86400):
                 continue
-        elif now - float(h.get("first_seen", now)) < CRON_FAIL_HOLD_S and int(h.get("runs", 1)) < CRON_FAIL_RUNS:
+        elif not h.get("now") and now - float(h.get("first_seen", now)) < CRON_FAIL_HOLD_S \
+                and int(h.get("runs", 1)) < CRON_FAIL_RUNS:
             continue
         name = h.get("name") or job
         try:
@@ -384,6 +385,8 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
                 # held here and posts later in plain words only if the job keeps failing (issue 1515).
                 h = held.get(job) or {"first_seen": mt, "runs": 0}
                 h.update(name=str(name), last_seen=mt, runs=int(h.get("runs", 0)) + 1, reason=plain_reason(body))
+                if responder:
+                    h["now"] = True                    # a broken responder is never silent: it posts at once
                 held[job] = h
                 skipped += 1
                 done.add(key)
