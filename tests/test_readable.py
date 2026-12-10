@@ -210,7 +210,7 @@ class ReadableTests(unittest.TestCase):
         (cron / "jobs.json").write_text(json.dumps({"jobs": [{"id": "job1", "name": "Backup check"}]}))
         f = cron / "output" / "job1" / "2026-12-01_10-00-00.md"
         f.write_text("# Cron Job: Backup check\n\n**Status:** error\n\n## Error\n\n```\nboom\n```\n")
-        old = time.time() - 600
+        old = time.time() - 4000                                   # past the relay's one-hour hold (wizard-os#1515)
         os.utime(f, (old, old))
         (self.data / "cron-relay-settings.json").write_text(json.dumps({"failures": "off"}))
         state = str(self.data / "cron-relay.json")

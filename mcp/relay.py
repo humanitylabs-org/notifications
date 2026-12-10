@@ -3,8 +3,12 @@
 # Reads the Hermes cron folder (mounted read-only at CRON_DIR) every few minutes and posts each new run to the
 # `cron` topic, so the inbox shows what scheduled jobs did without the agent spending a turn on it. Rules:
 # - silent runs ([SILENT], "no change") post nothing;
-# - an identical failure alerts once, then at most once a day while it keeps failing; a changed error, or a
-#   failure that comes back after a success, alerts at once;
+# - a run that failed in the engine (Hermes' Error section or failed status: tracebacks, paths, job ids, hermes
+#   commands) is never posted as it is (wizard-os issue 1515): it is held on the box, the job's next good run drops it,
+#   and only a failure that persists (CRON_FAIL_HOLD_MIN, default 60, with no good run, or CRON_FAIL_RUNS, default 3,
+#   failed runs in a row) posts once in plain words, then at most once a day while it keeps failing;
+# - a failure the agent wrote itself (a [CRON_FAILURE] reply, or a reply about a failure) posts as written: an identical
+#   one alerts once, then at most once a day; a changed one, or one that comes back after a success, alerts at once;
 # - dated outcomes are never merged (numbers and dates are kept), so each daily report is its own item;
 # - jobs listed in CRON_QUIET_JOBS (ids or names) never post a success (an app badge covers them); their
 #   failures still alert;
@@ -46,6 +50,11 @@ CRON_STATE = os.environ.get("CRON_STATE", os.path.join(os.path.dirname(STATE_FIL
 CRON_FAILURES = os.environ.get("CRON_FAILURES", "auto").strip().lower()
 CRON_RESPONDER = {x.strip().lower() for x in os.environ.get("CRON_RESPONDER", "Failure responder").split(",") if x.strip()}
 CRON_ESCALATE_H = float(os.environ.get("CRON_ESCALATE_H", "24") or 24)
+# A run that failed in the engine (wizard-os issue 1515) is held on the box: the job's next good run drops it, and
+# only a failure that persists (no good run CRON_FAIL_HOLD_MIN minutes after the first failed run, or
+# CRON_FAIL_RUNS failed runs in a row) posts, once, in plain words. 0 minutes = post at the first failure.
+CRON_FAIL_HOLD_S = max(0.0, float(os.environ.get("CRON_FAIL_HOLD_MIN", "60") or 0) * 60)
+CRON_FAIL_RUNS = max(1, int(os.environ.get("CRON_FAIL_RUNS", "3") or 3))
 
 
 def _job_apps(raw):
@@ -167,6 +176,66 @@ def cron_summarize(text, job=None):
     return failed, body
 
 
+def engine_failed(text):
+    """True when Hermes itself marked the run failed (an Error section or a failed/error/blocked status): the raw
+    engine output, as opposed to a reply the agent wrote for the owner."""
+    return bool(_section(text, "Error")) or bool(re.search(r"^\*\*Status:\*\*[ \t]*(error|failed|blocked)", text, re.M | re.I))
+
+
+_REASONS = (
+    (r"timed? ?out|timeout|stalled|inactiv|took too long|deadline", "it took too long and was stopped"),
+    (r"\b(401|403)\b|unauthori[sz]ed|forbidden|api[ _-]?key|credential|sign[ -]?in|\\bauth", "the AI service refused its sign-in"),
+    (r"\b429\b|rate[ _-]?limit|quota|usage limit|too many requests|insufficient[ _]credit|billing", "the AI service's usage limit was reached"),
+    (r"no space|disk full|enospc|out of disk", "the disk is full"),
+    (r"permission denied|eacces|not permitted", "it wasn't allowed to open something it needs"),
+    (r"connection|network|unreachable|resolve host|dns|refused|temporar|unavailable|\b50[234]\b", "it couldn't reach a service it needs"),
+    (r"not found|no such file|modulenotfound|importerror|cannot import|missing", "something it needs is missing"),
+)
+
+
+def plain_reason(text):
+    """One plain phrase for why a run failed. Never the raw text: no traceback, paths, ids or commands (issue 1515)."""
+    low = str(text or "").lower()
+    for rx, phrase in _REASONS:
+        if re.search(rx, low):
+            return phrase
+    return "it stopped with an error"
+
+
+def failure_message(name, h, now):
+    """The one owner post for a failure that persists: what, since when, why in plain words."""
+    since = time.strftime("%d %b %H:%M UTC", time.gmtime(float(h.get("first_seen", now))))
+    runs = int(h.get("runs", 1))
+    tries = "1 try" if runs == 1 else "%d tries in a row" % runs
+    return ("%s hasn't worked since %s (%s): %s. The details are kept on your Wizard; ask your agent to look into it "
+            "if you need it to run." % (name, since, tries, h.get("reason") or "it stopped with an error"))
+
+
+def _release_held(held, post, now):
+    """Post each held failure that persisted: once per episode, then at most once a day while new runs keep failing."""
+    sent = 0
+    for job, h in sorted(held.items()):
+        posted = float(h.get("posted", 0) or 0)
+        if posted and now - float(h.get("last_seen", 0)) > 14 * 86400:
+            held.pop(job, None)                     # a removed or long-stopped job: its told episode is forgotten
+            continue
+        if posted:
+            if not (float(h.get("last_seen", 0)) > posted and now - posted >= 86400):
+                continue
+        elif now - float(h.get("first_seen", now)) < CRON_FAIL_HOLD_S and int(h.get("runs", 1)) < CRON_FAIL_RUNS:
+            continue
+        name = h.get("name") or job
+        try:
+            ok = post("Failed: " + str(name), failure_message(name, h, now), 4, ["cron", "warning"] + _app_tags(job, name))
+        except OSError:
+            ok = False
+        if not ok:
+            break                                   # retried next pass
+        h["posted"] = now
+        sent += 1
+    return sent
+
+
 NOTIFIED_DIR = "wizard-notified"
 
 
@@ -243,6 +312,7 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
             st = {"since": (now or time.time()) - CRON_LOOKBACK_H * 3600, "done": []}
         done = set(st.get("done", []))
         alerts = st.get("failure_alerts", {})
+        held = st.get("held_failures", {})
         quiet_days = st.get("quiet_days", {})
         since = float(st.get("since", 0))
         names = _job_names(cron_dir)
@@ -283,6 +353,7 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
             if s is None:
                 if not re.search(r"^\*\*Status:\*\*[ \t]*(error|failed|blocked)", raw, re.M | re.I):
                     alerts.pop(job, None)
+                    held.pop(job, None)                # the job works again: its held failure is never posted
                     open_f.pop(job, None)              # a clean run closes the agent's open failure
                 skipped += 1
                 done.add(key)
@@ -306,6 +377,17 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
             responder = to_agent and _is_responder(job, name)
             if responder:                              # it speaks only when the owner must act; its own crash is a failure
                 failed = bool(_section(raw, "Error")) or bool(re.search(r"^\*\*Status:\*\*[ \t]*(error|failed)", raw, re.M | re.I))
+            if not failed:
+                held.pop(job, None)
+            elif engine_failed(raw) and body.split("\n", 1)[0].strip().upper() != "[CRON_FAILURE]":
+                # The engine's raw failure (traceback, paths, ids, hermes commands) never goes to the owner: it is
+                # held here and posts later in plain words only if the job keeps failing (issue 1515).
+                h = held.get(job) or {"first_seen": mt, "runs": 0}
+                h.update(name=str(name), last_seen=mt, runs=int(h.get("runs", 0)) + 1, reason=plain_reason(body))
+                held[job] = h
+                skipped += 1
+                done.add(key)
+                continue
             suppress, receipt = cron_failure_policy(job, body, failed, alerts, mt)
             if suppress:
                 skipped += 1
@@ -333,6 +415,7 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
             if receipt is not None:
                 alerts[job] = receipt
             sent += 1
+        sent += _release_held(held, post, now or time.time())
         if to_agent:
             sent += _escalate(open_f, _read_json(os.path.join(os.path.dirname(state_path) or ".", "cron-failures-ack.json"), {}), post, now or time.time())
             _write_json(failures_path, open_f)
@@ -340,7 +423,7 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
         quiet_days = dict(sorted(quiet_days.items())[-60:])
         tmp = state_path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"since": since, "done": keep, "failure_alerts": alerts, "quiet_days": quiet_days}, f)
+            json.dump({"since": since, "done": keep, "failure_alerts": alerts, "held_failures": held, "quiet_days": quiet_days}, f)
         os.replace(tmp, state_path)
         return {"sent": sent, "skipped": skipped}
 
@@ -355,7 +438,7 @@ def _escalate(open_f, ack, post, now):
         if now - float(o.get("first_seen", now)) < CRON_ESCALATE_H * 3600:
             continue
         hours = int((now - float(o["first_seen"])) // 3600)
-        msg = "Failing for %d hours and the agent has not fixed it yet. Latest:\n%s" % (hours, o.get("body", ""))
+        msg = "Failing for %d hours and the agent has not fixed it yet: %s." % (hours, plain_reason(o.get("body", "")))
         try:
             ok = post("Still failing: " + o.get("name", job), msg, 4, ["cron", "warning"] + _app_tags(job, o.get("name", job)))
         except OSError:

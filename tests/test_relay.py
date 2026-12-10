@@ -80,18 +80,67 @@ class RelayTests(unittest.TestCase):
         self.run_once()
         self.assertEqual(len(self.posts), 1); self.assertTrue(self.posts[0][0].startswith("Failed: "))
         self.assertEqual(self.posts[0][2], 4)
-        self.add("job1", "3.md", run_md(status="error", error="disk full"), self.t0 + 86400 + 60)
-        self.run_once(now=self.t0 + 86400 + 120)
-        self.assertEqual(len(self.posts), 2)          # daily safety reminder
+        self.add("job1", "3.md", run_md(status="error", error="disk full"), self.t0 + 90000)
+        self.run_once(now=self.t0 + 90100)
+        self.run_once(now=self.t0 + 90200)
+        self.assertEqual(len(self.posts), 2)          # daily safety reminder, only once
+
+    # ---- wizard-os issue 1515: raw engine failures stay on the box ----
+    TRACE = ('Traceback (most recent call last):\n  File "/opt/hermes/cron/scheduler.py", line 2601, in run_job\n'
+             '    result = agent.run_conversation(prompt)\nRuntimeError: lane store busy; see `hermes cron runs job1` '
+             '(output saved under ~/.hermes/cron/output/job1/); run it again with `hermes cron run job1`, '
+             'pause it with `hermes cron pause job1`')
+
+    def test_failure_that_recovers_on_the_next_run_posts_nothing(self):
+        self.add("job1", "1.md", run_md(status="error", error=self.TRACE), self.t0)
+        self.run_once(now=self.t0 + 60)
+        self.assertEqual(self.posts, [])                                  # held, not posted
+        self.add("job1", "2.md", run_md(response="[SILENT]"), self.t0 + 120)
+        self.run_once(now=self.t0 + 300); self.run_once(now=self.t0 + 7 * 3600)
+        self.assertEqual(self.posts, [])                                  # it recovered: never posted
+        self.assertEqual(json.loads(Path(self.state).read_text())["held_failures"], {})
+
+    def test_failure_that_persists_posts_once_in_plain_words(self):
+        self.add("job1", "1.md", run_md(status="error", error=self.TRACE), self.t0)
+        self.run_once(now=self.t0 + 60); self.run_once(now=self.t0 + 1800)
+        self.assertEqual(self.posts, [])                                  # still inside the hour
+        self.run_once(now=self.t0 + 3700)
+        self.assertEqual(len(self.posts), 1)
+        title, msg, prio, tags = self.posts[0]
+        self.assertEqual(title, "Failed: Backup check"); self.assertEqual(prio, 4); self.assertIn("warning", tags)
+        self.assertIn("Backup check hasn't worked since", msg); self.assertIn("(1 try)", msg)
+        for raw in ("Traceback", "/opt/", "~/.hermes", "hermes cron", "job1", "RuntimeError", "`"):
+            self.assertNotIn(raw, msg)
+        self.run_once(now=self.t0 + 7200); self.assertEqual(len(self.posts), 1)   # once
+
+    def test_failures_in_a_row_post_before_the_hour(self):
+        for i in range(3):
+            self.add("job1", "%d.md" % i, run_md(status="error", error="ConnectionError: unreachable"), self.t0 + i * 60)
+        self.run_once(now=self.t0 + 300)
+        self.assertEqual(len(self.posts), 1); self.assertIn("3 tries in a row", self.posts[0][1])
+        self.assertIn("couldn't reach a service it needs", self.posts[0][1])
+
+    def test_plain_reasons(self):
+        r = self.ns["plain_reason"]
+        self.assertEqual(r("TimeoutError: job stalled"), "it took too long and was stopped")
+        self.assertEqual(r("HTTP 401 Unauthorized"), "the AI service refused its sign-in")
+        self.assertEqual(r("429 Too Many Requests"), "the AI service's usage limit was reached")
+        self.assertEqual(r("OSError: [Errno 28] No space left on device"), "the disk is full")
+        self.assertEqual(r("ValueError: bad lane"), "it stopped with an error")
+
+    def test_agent_declared_failure_still_posts_its_own_words(self):
+        self.add("job1", "1.md", run_md(status="failed", response="[CRON_FAILURE]\nThe bank login expired; please sign in again."), self.t0)
+        self.run_once(now=self.t0 + 60)
+        self.assertEqual(len(self.posts), 1); self.assertIn("bank login expired", self.posts[0][1])
 
     def test_changed_error_and_recurrence_alert(self):
         self.add("job1", "1.md", run_md(status="error", error="disk full"), self.t0)
         self.add("job1", "2.md", run_md(status="error", error="network down"), self.t0 + 60)
         self.add("job1", "3.md", run_md(response="All good now."), self.t0 + 120)
         self.add("job1", "4.md", run_md(status="error", error="disk full"), self.t0 + 180)
-        self.run_once()
-        self.assertEqual([p[0] for p in self.posts],
-                         ["Failed: Backup check", "Failed: Backup check", "Backup check", "Failed: Backup check"])
+        self.run_once(now=self.t0 + 3800)
+        # The first two failures recovered at the third run: only the success and the failure that came back post.
+        self.assertEqual([p[0] for p in self.posts], ["Backup check", "Failed: Backup check"])
 
     def test_dated_outcomes_are_not_merged(self):
         self.add("job1", "1.md", run_md(response="Report for 23 Oct: 4 items."), self.t0)
@@ -103,7 +152,7 @@ class RelayTests(unittest.TestCase):
         self.run_once(); self.assertEqual(self.posts, [])
         st = json.loads(Path(self.state).read_text()); self.assertIn("2026-10-24", st["quiet_days"])
         self.add("morning", "2026-10-25_02-00-00.md", run_md(status="error", error="model timeout"), self.t0 + 60)
-        self.run_once(); self.assertEqual(self.posts[0][0], "Failed: Morning briefing")
+        self.run_once(now=self.t0 + 3700); self.assertEqual(self.posts[0][0], "Failed: Morning briefing")
 
     def test_quiet_by_name(self):
         ns = load({"CRON_QUIET_JOBS": "Backup Check"})
@@ -114,8 +163,9 @@ class RelayTests(unittest.TestCase):
         self.add("job1", "1.md", run_md(status="error", error="disk full"), self.t0)
         self.fail_posts = True; self.assertEqual(self.run_once()["sent"], 0)
         st = json.loads(Path(self.state).read_text())
-        self.assertEqual(st["done"], []); self.assertNotIn("job1", st["failure_alerts"])
+        self.assertNotIn("posted", st["held_failures"]["job1"]); self.assertNotIn("job1", st["failure_alerts"])
         self.fail_posts = False; self.assertEqual(self.run_once()["sent"], 1)
+        self.assertEqual(self.run_once()["sent"], 0)
 
     def test_first_pass_ignores_old_history_and_fresh_files(self):
         self.add("job1", "old.md", run_md(response="ancient"), time.time() - 3 * 86400)
@@ -175,7 +225,7 @@ class RelayTests(unittest.TestCase):
         self.responder_box()
         self.add("resp", "1.md", run_md(response="Needs you: add Codex credits. Failed to fix."), self.t0)
         self.add("resp", "2.md", run_md(status="error", error="provider down"), self.t0 + 60)
-        self.run_once()
+        self.run_once(now=self.t0 + 3700)                 # its own crash posts too, once it persisted
         self.assertEqual([(p[0], p[2]) for p in self.posts], [("Failure responder", 4), ("Failed: Failure responder", 4)])
         self.assertEqual(self.openf(), {})
 

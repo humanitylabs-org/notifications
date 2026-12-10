@@ -41,6 +41,10 @@ services:
       # Failures go to the agent's 'Failure responder' cron job when one exists (auto); owner = always post.
       CRON_FAILURES: ${CRON_FAILURES:-auto}
       CRON_ESCALATE_H: ${CRON_ESCALATE_H:-24}
+      # a raw engine failure posts (in plain words) only if no good run follows within this many minutes, or after
+      # this many failed runs in a row (wizard-os#1515)
+      CRON_FAIL_HOLD_MIN: ${CRON_FAIL_HOLD_MIN:-60}
+      CRON_FAIL_RUNS: ${CRON_FAIL_RUNS:-3}
       # Thumbnails: up to four host folders whose images notifications may show (MEDIA:<path> lines), each
       # mounted read-only at its own path. Unset = none.
       INBOX_MEDIA_ROOTS: ${INBOX_MEDIA_1:-}:${INBOX_MEDIA_2:-}:${INBOX_MEDIA_3:-}:${INBOX_MEDIA_4:-}
