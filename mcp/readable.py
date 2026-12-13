@@ -92,7 +92,9 @@ def _resolves(host):
 def router_reachable_url(url):
     """The router's address as this container can reach it. A box whose router runs on the host network has no
     `wizard-connection-router` name on the app's network (issue 52): then the same port on the host
-    (host.docker.internal, mapped to the host gateway in the compose file) is used instead."""
+    (host.docker.internal, mapped to the host gateway in the compose file) is used instead. That reaches a router
+    listening on all addresses (the router's default, WIZARD_ROUTER_BIND=0.0.0.0), never one bound to loopback only:
+    the health answer then says so."""
     parts = urllib.parse.urlsplit(url)
     host = parts.hostname or ""
     if not host or not ROUTER_HOST_FALLBACK or _resolves(host) or not _resolves(ROUTER_HOST_FALLBACK):
@@ -112,7 +114,11 @@ def router_status():
         with opener.open(url + "/health", timeout=4) as r:
             return {"url": url, "reachable": 200 <= r.status < 300}
     except (OSError, ValueError) as e:
-        return {"url": url, "reachable": False, "error": type(e).__name__}
+        out = {"url": url, "reachable": False, "error": type(e).__name__}
+        if urllib.parse.urlsplit(url).hostname == ROUTER_HOST_FALLBACK:
+            out["hint"] = ("the router runs on the host network: it must listen on more than 127.0.0.1 "
+                           "(WIZARD_ROUTER_BIND=0.0.0.0, its default), or set WIZARD_ROUTER_URL")
+        return out
 
 
 def read_router_stream(response):

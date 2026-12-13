@@ -94,8 +94,11 @@ def http(method, path, body=None, headers=None, timeout=60):
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     if method in ("POST", "PUT") and UPSTREAM_PASSWORD_FILE:
         # Only when set (issue 52): the shipped engine has no logins and needs none; a box that locks it names the file.
-        with open(UPSTREAM_PASSWORD_FILE) as f:
-            secret = f.read().strip()
+        try:
+            with open(UPSTREAM_PASSWORD_FILE) as f:
+                secret = f.read().strip()
+        except OSError as e:
+            raise OSError("cannot read UPSTREAM_PASSWORD_FILE %s: %s" % (UPSTREAM_PASSWORD_FILE, e.strerror)) from None
         req.add_header("Authorization", "Basic " + base64.b64encode(("%s:%s" % (UPSTREAM_USER, secret)).encode()).decode())
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, r.read()

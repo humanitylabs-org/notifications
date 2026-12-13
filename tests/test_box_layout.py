@@ -107,6 +107,18 @@ class BoxLayoutTests(unittest.TestCase):
         self.assertEqual(ns["router_config"](), ("http://host.docker.internal:8802", "g-1"))
         ns["_resolves"] = lambda host: False                         # no host gateway either: the address is left alone
         self.assertEqual(ns["router_config"](), ("http://wizard-connection-router:8802", "g-1"))
+        ns["_resolves"] = lambda host: host == "host.docker.internal"
+        ns["ROUTER_HOST_FALLBACK"] = "host.docker.internal"
+
+        def refused(*a, **k):
+            raise ConnectionRefusedError()
+        ns["urllib"].request.build_opener, real = (lambda *h: type("O", (), {"open": staticmethod(refused)})()), ns["urllib"].request.build_opener
+        try:
+            status = ns["router_status"]()                           # a router bound to the host's loopback only
+        finally:
+            ns["urllib"].request.build_opener = real
+        self.assertEqual((status["url"], status["reachable"]), ("http://host.docker.internal:8802", False))
+        self.assertIn("WIZARD_ROUTER_BIND", status["hint"])
 
     def test_publish_password_only_when_set(self):
         seen = []
@@ -137,6 +149,9 @@ class BoxLayoutTests(unittest.TestCase):
             finally:
                 ns["urllib"].request.urlopen = real
         self.assertEqual(seen, [None, None, "Basic " + base64.b64encode(b"readable:s3cret").decode(), None])
+        ns = load({"UPSTREAM_PASSWORD_FILE": str(self.legacy / "missing"), "INBOX_STATE": str(self.data / "inbox.json")})
+        with self.assertRaisesRegex(OSError, "cannot read UPSTREAM_PASSWORD_FILE"):
+            ns["http"]("POST", "/", b"{}")
 
     def test_compose_wires_the_box_layout(self):
         text = (ROOT / "runtipi/docker-compose.yml").read_text()
