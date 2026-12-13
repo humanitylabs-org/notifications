@@ -223,6 +223,8 @@ def _cron_post(title, message, priority, tags):
     payload = {"topic": CRON_TOPIC, "title": title[:250], "message": message[:3800], "priority": priority, "tags": tags}
     if switch_on(READABLE_SWITCH):
         return readable_accept(payload)          # plain words; only "needs you" reaches the phone (issue 45)
+    if held(payload, reason="replay" if title.startswith("Still failing") else "arrival"):
+        return True                              # the agent checks it first (issue 940)
     status, _ = http("POST", "/", json.dumps(payload).encode(), {"Content-Type": "application/json"}, timeout=20)
     return status == 200
 

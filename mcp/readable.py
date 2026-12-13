@@ -216,8 +216,14 @@ def _when(at):
     return "%d %s %02d:%02d UTC" % (t.tm_mday, time.strftime("%b", t), t.tm_hour, t.tm_min)
 
 
-def _deliver_readable(uid, payload, result, push=True, at=None):
+def _deliver_readable(uid, payload, result, push=True, at=None, retry=False):
     """Publish a "needs you" rewrite to ntfy (the phone); anything else, or a late retry, stays a quiet store row."""
+    if result["verdict"] == "needs_you":
+        # The agent checks it first (wizard-agent-service issue 940); a late one stays a quiet row when released.
+        h = held(dict(payload, title=result["title"], message=result["body"], priority=4), reason="replay" if retry else "arrival",
+                 at=at, quiet=not push)
+        if h:
+            return {**h, **result}
     if result["verdict"] != "needs_you" or not push:
         return {"id": uid, "event": "message", "time": int(time.time()), "topic": "inbox", "priority": 4 if result["verdict"] == "needs_you" else 1,
                 "sent": False, "pushed": False, **result}
@@ -281,7 +287,7 @@ def _rewrite_and_deliver(payload, uid=None, rewrite=None):
     if previous.get("pushed") and result["verdict"] == "needs_you":
         sent = previous                          # already on the phone: a retry never pushes it twice
     else:
-        sent = _deliver_readable(uid, payload, result, push=not late, at=at)
+        sent = _deliver_readable(uid, payload, result, push=not late, at=at, retry=bool(old))
     with readable_db() as db:
         # A fallback is one quiet inbox row; its retry updates that same row.
         db.execute("UPDATE updates SET pending=?,sent=? WHERE id=?", (pending, json.dumps(sent), uid))
@@ -323,6 +329,12 @@ def readable_messages():
         except ValueError:
             continue
         mid = sent.get("id", row["id"])
+        if sent.get("held"):
+            # Held for the agent's check (issue 940): shown only once released quietly; archived ones and pushed
+            # ones come from the check store and ntfy.
+            state, quiet = alert_check_state(sent.get("check", ""))
+            if state != "shown" or not quiet:
+                continue
         details[mid] = str(raw.get("title", "")) + "\n\n" + str(raw.get("message", ""))
         quiet_need = result.get("verdict") == "needs_you" and sent and not sent.get("pushed")
         if result.get("verdict") == "fyi" or quiet_need:
@@ -551,25 +563,31 @@ def _hdr(headers, q, *names):
     return ""
 
 
+def parse_publish(method, path, query, headers, body):
+    """An ntfy publish (JSON at /, or text at /<topic> with ntfy's Title/Priority/Tags/Click headers) as a payload.
+    Raises ValueError / UnicodeError for something that is not one."""
+    q = urllib.parse.parse_qs(query)
+    if method == "POST" and path == "/" or headers.get("content-type", "").startswith("application/json"):
+        return json.loads(body)
+    payload = {"topic": path.strip("/").split("/")[0], "message": body.decode("utf-8") or (q.get("message") or q.get("m") or [""])[0],
+               "title": _hdr(headers, q, "title", "x-title", "t")}
+    pr = _hdr(headers, q, "priority", "x-priority", "prio", "p").strip().lower()
+    if pr:
+        payload["priority"] = PRIORITIES.get(pr, int(pr) if pr.isdigit() and 1 <= int(pr) <= 5 else 3)
+    tags = _hdr(headers, q, "tags", "x-tags", "tag", "ta")
+    if tags:
+        payload["tags"] = [t.strip() for t in tags.split(",") if t.strip()][:5]
+    click = _hdr(headers, q, "click", "x-click")
+    if click:
+        payload["click"] = click
+    return payload
+
+
 def readable_publish(method, path, query, headers, body):
     """ntfy-compatible publishing (JSON at /, or text at /<topic> with ntfy's Title/Priority/Tags/Click headers).
     Text only, like the owner-local front: ntfy attachments, actions and other fields are not carried over."""
     try:
-        q = urllib.parse.parse_qs(query)
-        if method == "POST" and path == "/" or headers.get("content-type", "").startswith("application/json"):
-            payload = json.loads(body)
-        else:
-            payload = {"topic": path.strip("/").split("/")[0], "message": body.decode("utf-8") or (q.get("message") or q.get("m") or [""])[0],
-                       "title": _hdr(headers, q, "title", "x-title", "t")}
-            pr = _hdr(headers, q, "priority", "x-priority", "prio", "p").strip().lower()
-            if pr:
-                payload["priority"] = PRIORITIES.get(pr, int(pr) if pr.isdigit() and 1 <= int(pr) <= 5 else 3)
-            tags = _hdr(headers, q, "tags", "x-tags", "tag", "ta")
-            if tags:
-                payload["tags"] = [t.strip() for t in tags.split(",") if t.strip()][:5]
-            click = _hdr(headers, q, "click", "x-click")
-            if click:
-                payload["click"] = click
+        payload = parse_publish(method, path, query, headers, body)
         if not isinstance(payload, dict) or not isinstance(payload.get("message"), str) or not payload["message"].strip():
             return _json(400, {"error": "message is required"})
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(payload.get("topic") or TOPIC)):
