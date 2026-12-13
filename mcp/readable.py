@@ -216,8 +216,14 @@ def _when(at):
     return "%d %s %02d:%02d UTC" % (t.tm_mday, time.strftime("%b", t), t.tm_hour, t.tm_min)
 
 
-def _deliver_readable(uid, payload, result, push=True, at=None):
+def _deliver_readable(uid, payload, result, push=True, at=None, retry=False):
     """Publish a "needs you" rewrite to ntfy (the phone); anything else, or a late retry, stays a quiet store row."""
+    if result["verdict"] == "needs_you":
+        # The agent checks it first (wizard-agent-service issue 940); a late one stays a quiet row when released.
+        h = held(dict(payload, title=result["title"], message=result["body"], priority=4), reason="replay" if retry else "arrival",
+                 at=at, quiet=not push)
+        if h:
+            return {**h, **result}
     if result["verdict"] != "needs_you" or not push:
         return {"id": uid, "event": "message", "time": int(time.time()), "topic": "inbox", "priority": 4 if result["verdict"] == "needs_you" else 1,
                 "sent": False, "pushed": False, **result}
@@ -281,7 +287,7 @@ def _rewrite_and_deliver(payload, uid=None, rewrite=None):
     if previous.get("pushed") and result["verdict"] == "needs_you":
         sent = previous                          # already on the phone: a retry never pushes it twice
     else:
-        sent = _deliver_readable(uid, payload, result, push=not late, at=at)
+        sent = _deliver_readable(uid, payload, result, push=not late, at=at, retry=bool(old))
     with readable_db() as db:
         # A fallback is one quiet inbox row; its retry updates that same row.
         db.execute("UPDATE updates SET pending=?,sent=? WHERE id=?", (pending, json.dumps(sent), uid))
@@ -323,6 +329,12 @@ def readable_messages():
         except ValueError:
             continue
         mid = sent.get("id", row["id"])
+        if sent.get("held"):
+            # Held for the agent's check (issue 940): shown only once released quietly; archived ones and pushed
+            # ones come from the check store and ntfy.
+            state, quiet = alert_check_state(sent.get("check", ""))
+            if state != "shown" or not quiet:
+                continue
         details[mid] = str(raw.get("title", "")) + "\n\n" + str(raw.get("message", ""))
         quiet_need = result.get("verdict") == "needs_you" and sent and not sent.get("pushed")
         if result.get("verdict") == "fyi" or quiet_need:

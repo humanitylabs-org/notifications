@@ -19,6 +19,20 @@ def item_app(tags):
             return t[len(APP_TAG):]
     return ""
 PRIORITIES = {"min": 1, "low": 2, "default": 3, "high": 4, "urgent": 5}
+# Later parts may take over an alert before it is published (alert self-check, wizard-agent-service issue 940):
+HOLD = []             # fn(payload, reason=, at=, quiet=) -> held result or None (None: publish as today)
+RECHECK = []          # fn(item id, reason) -> an existing item came back (opened): check it again
+MESSAGE_SOURCES = []  # fn() -> (messages not in ntfy, {item id: note}) for the inbox
+KEEP_MARK = []        # fn(mark key) -> True keeps that mark although ntfy does not list it
+
+
+def held(payload, **kw):
+    """The first part that holds this alert back (its result), or None."""
+    for hook in HOLD:
+        r = hook(payload, **kw)
+        if r:
+            return r
+    return None
 
 
 def _box_only():
@@ -67,6 +81,9 @@ def notify(message, title="", priority="default", link="", tags="", app=""):
         payload["tags"] = payload.get("tags", []) + [APP_TAG + app]
     if switch_on(READABLE_SWITCH):
         return readable_notify(payload)          # readable inbox (issue 45): plain words, only "needs you" pushes
+    h = held(payload)
+    if h:
+        return {"sent": True, "id": h.get("id"), "topic": TOPIC, "time": h.get("time"), "held": True}
     status, raw = http("POST", "/", json.dumps(payload).encode(), {"Content-Type": "application/json"}, timeout=20)
     sent = json.loads(raw or b"{}")
     return {"sent": True, "id": sent.get("id"), "topic": TOPIC, "time": sent.get("time")}
@@ -296,6 +313,8 @@ def _messages(since="all"):
                 raise RuntimeError("ntfy stopped the %s list part-way: %s" % (t.strip(), m.get("error") or m.get("http")))
     if switch_on(READABLE_SWITCH):
         out = readable_merge(out)                # the quiet rows live only in the readable store (issue 45)
+    for source in MESSAGE_SOURCES:
+        out = out + source()[0]                  # alerts the agent archived before they were ever shown
     out.sort(key=lambda m: m.get("time", 0), reverse=True)
     return out
 
@@ -303,6 +322,9 @@ def _messages(since="all"):
 def inbox_items(view="inbox", limit=200):
     st = _load_state()
     readable = switch_on(READABLE_SWITCH)
+    notes = {}
+    for source in MESSAGE_SOURCES:
+        notes.update(source()[1])
     items = []
     for m in _messages():
         s = st.get(m["id"], {})
@@ -314,6 +336,14 @@ def inbox_items(view="inbox", limit=200):
               "read": bool(s.get("read")), "flag": bool(s.get("flag")), "archived": bool(s.get("archived"))}
         if readable:
             it.update(details=m.get("details", ""), thread_title=m.get("thread_title", it["title"]))
+        n = notes.get(m["id"])
+        if n:
+            # The agent's check (issue 940): what it did, shown with the item and kept in Archive.
+            it["check"] = n
+            line = ("What I did: " if n["verdict"] in ("stale", "resolved", "fixed") else
+                    "Already checked: " if n["verdict"] == "needs_owner" else "Couldn't verify: ") + n["note"]
+            if line not in it["message"]:
+                it["message"] = (it["message"].rstrip() + "\n\n" + line).strip()
         items.append(it)
     if readable:
         return readable_inbox(items, view, limit)   # one row per scheduled job, counted the same way
@@ -371,6 +401,8 @@ def _prune_marks(st, now):
 def _store_mark(k):
     """A mark on a readable-inbox store row (issue 45) is kept whatever the switch says: those rows are not in ntfy,
     and turning the switch off for a while must not cost them their read and archived state."""
+    if any(keep(k) for keep in KEEP_MARK):
+        return True
     return k.startswith("r-") and os.path.exists(os.environ.get("READABLE_DB") or os.path.join(os.path.dirname(STATE_FILE) or ".", "readable.sqlite3"))
 
 
@@ -788,7 +820,12 @@ def inbox_route(method, path, query, headers, body):
         if not headers.get("content-type", "").startswith("application/json"):
             return _json(415, {"error": "send application/json"})
         d = json.loads(body or b"{}")
-        return _json(200, inbox_mark(d.get("ids"), at=d.get("at"), read=d.get("read"), flag=d.get("flag"), archived=d.get("archived")))
+        r = inbox_mark(d.get("ids"), at=d.get("at"), read=d.get("read"), flag=d.get("flag"), archived=d.get("archived"))
+        if d.get("read") is True and RECHECK and isinstance(d.get("ids"), list):
+            opened = [str(i)[:128] for i in d["ids"][:20]]
+            # The owner opened it: the agent checks it again (issue 940), in the background so the tap never waits.
+            threading.Thread(target=lambda: [hook(i, "open") for i in opened for hook in RECHECK], daemon=True).start()
+        return _json(200, r)
     if sub == "api/switches":
         return switches_route(method, headers, body)
     if method == "GET" and sub == "api/marks":

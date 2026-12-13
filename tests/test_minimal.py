@@ -68,12 +68,12 @@ class MinimalInboxTests(unittest.TestCase):
         self.assertIn('  package: source\n', (ROOT/'wizard.md').read_text())
     def test_runner_loads_every_part(self):
         ns = {}; exec((ROOT/'mcp/run.py').read_text(), {'__name__': 'runner', '__file__': str(ROOT/'mcp/run.py')}, ns)
-        self.assertEqual(ns['PARTS'], ('front.py', 'tools.py', 'minimal_assets.py', 'relay.py', 'phone.py', 'readable.py'))
+        self.assertEqual(ns['PARTS'], ('front.py', 'tools.py', 'minimal_assets.py', 'relay.py', 'phone.py', 'readable.py', 'selfcheck.py'))
         for name in ns['PARTS']:
             self.assertTrue((ROOT/'mcp'/name).is_file(), name)
         src = '\n\n'.join((ROOT/'mcp'/n).read_text() for n in ns['PARTS'])
         env = {'__name__': 'front_test'}; exec(compile(src, 'front', 'exec'), env)
-        for name in ('notify', 'main', 'cron_relay_once', 'ingest_feed', 'MINIMAL_ASSETS'):
+        for name in ('notify', 'main', 'cron_relay_once', 'ingest_feed', 'MINIMAL_ASSETS', 'alert_hold'):
             self.assertIn(name, env)
         self.assertIn('notify', env['TOOLS'])
 if __name__ == '__main__': unittest.main()

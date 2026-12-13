@@ -41,6 +41,10 @@ services:
       # Failures go to the agent's 'Failure responder' cron job when one exists (auto); owner = always post.
       CRON_FAILURES: ${CRON_FAILURES:-auto}
       CRON_ESCALATE_H: ${CRON_ESCALATE_H:-24}
+      # Alert self-check (switch alerts-self-check): the agent is woken through the Agent Service's app wake route
+      # with this app's own app token (the App Manager fills NOTIFICATIONS_AGENT_INBOX_TOKEN, like Mail's).
+      NOTIFICATIONS_AGENT_SERVICE: ${NOTIFICATIONS_AGENT_SERVICE:-http://wizard-agent-service:8787}
+      NOTIFICATIONS_AGENT_INBOX_TOKEN: ${NOTIFICATIONS_AGENT_INBOX_TOKEN:-}
       # Thumbnails: up to four host folders whose images notifications may show (MEDIA:<path> lines), each
       # mounted read-only at its own path. Unset = none.
       INBOX_MEDIA_ROOTS: ${INBOX_MEDIA_1:-}:${INBOX_MEDIA_2:-}:${INBOX_MEDIA_3:-}:${INBOX_MEDIA_4:-}
