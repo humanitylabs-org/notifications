@@ -173,6 +173,26 @@ class AlertSelfCheckTests(unittest.TestCase):
         self.assertEqual(self.items(), [])
         self.assertEqual(len(self.items("archive")), 1)
 
+    def test_other_apps_publishing_through_the_front_are_checked(self):
+        """An app (backups, App Manager) publishing straight to ntfy with the readable inbox off is held too."""
+        hook = self.ns["selfcheck_publish_hook"]
+        self.assertIsNone(hook("POST", "/"))                        # switch off: the raw proxy, as before
+        self.on()
+        fn = hook("POST", "/")
+        self.assertIsNotNone(fn)
+        self.assertIsNone(hook("GET", "/wizard/json"))              # reading is never taken over
+        alert = {"topic": "wizard", "title": "Code backed up, approval needed", "message": "Approve the new target.", "priority": 4}
+        status, _, raw = fn("POST", "/", "", {"content-type": "application/json"}, json.dumps(alert).encode())
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(raw)["held"])
+        self.assertEqual(self.ntfy.msgs, [])
+        self.woke()
+        quiet = {"topic": "wizard", "title": "Backup done", "message": "All fine.", "priority": 3}
+        status, _, raw = fn("POST", "/", "", {"content-type": "application/json", ":peer": "10.0.0.2", "host": "x"}, json.dumps(quiet).encode())
+        self.assertEqual((status, len(self.ntfy.msgs), self.ntfy.msgs[0]["title"]), (200, 1, "Backup done"))   # unchanged
+        self.ns["set_switch"]("readable-inbox", on=True)
+        self.assertIsNone(hook("POST", "/"))                        # the readable inbox's own hook holds it then
+
     def test_readable_retry_is_a_replay_and_holds(self):
         self.on()
         self.ns["set_switch"]("readable-inbox", on=True)

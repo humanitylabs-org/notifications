@@ -65,7 +65,7 @@ def _wake_agent(reason, waiting):
         return ALERT_WAKE[0](reason, waiting)
     if not AGENT_SERVICE or not AGENT_TOKEN:
         raise RuntimeError("this app has no connection to your agent yet")
-    body = json.dumps({"event": "alert_check", "data": {"waiting": waiting, "reason": reason}}).encode()
+    body = json.dumps({"event": "notifications.alert_check", "data": {"waiting": waiting, "reason": reason}}).encode()
     req = urllib.request.Request(AGENT_SERVICE + "/wizard/v1/agent-events", data=body, method="POST",
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + AGENT_TOKEN})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -277,6 +277,43 @@ def notifications_alert_verdict(id, verdict, note="", action=""):
     return alert_decide(id, verdict, note, action)
 
 
+_FORWARD_SKIP = ("host", "content-length", "connection", "keep-alive", "transfer-encoding", "expect")
+
+
+def selfcheck_publish(method, path, query, headers, body):
+    """Another app publishing straight to ntfy through this front (readable inbox off): a needs-you alert for the
+    inbox is held for the agent's check; everything else goes to ntfy unchanged, exactly as the proxy would."""
+    try:
+        payload = parse_publish(method, path, query, headers, body)
+    except (ValueError, UnicodeError):
+        payload = None
+    if isinstance(payload, dict) and str(payload.get("topic") or "") in [t.strip() for t in TOPICS] \
+            and isinstance(payload.get("message"), str) and payload["message"].strip():
+        h = alert_hold(payload)
+        if h:
+            return _json(200, h)
+    fwd = {k: v for k, v in headers.items() if not k.startswith(":") and k not in _FORWARD_SKIP}
+    try:
+        status, raw = http(method, path + ("?" + query if query else ""), body or None, fwd, timeout=30)
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    except OSError:
+        return _json(502, {"error": "notifications is starting or not reachable"})
+    return status, "application/json", raw
+
+
+def selfcheck_publish_hook(method, path):
+    """With the switch on and the readable inbox off (its own hook already holds alerts), publishing through this
+    front passes the alert self-check."""
+    m = _PUBLISH_PATH.fullmatch(path)
+    if not m or (m.group(1) or "") in ("v1", "mcp", "notifications") or switch_on(READABLE_SWITCH) \
+            or not switch_on(ALERTS_SELF_CHECK_SWITCH):
+        return None
+    if method in ("POST", "PUT") or (method == "GET" and path.rstrip("/").endswith(GET_PUBLISH)):
+        return selfcheck_publish
+    return None
+
+
 def _alert_check_loop():
     while True:
         try:
@@ -290,6 +327,7 @@ def _alert_check_loop():
 
 
 HOLD.append(alert_hold)
+PUBLISH.append(selfcheck_publish_hook)
 RECHECK.append(alert_recheck)
 MESSAGE_SOURCES.append(alert_check_messages)
 KEEP_MARK.append(lambda k: k.startswith("c-") and k in alert_check_ids())
