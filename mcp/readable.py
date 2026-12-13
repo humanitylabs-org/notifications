@@ -5,8 +5,11 @@
 # rewritten in plain words through the box's Connection Router (POST /v1/models/readable/run, declared in wizard.md
 # under requires.models). Only a "needs you" verdict is published to ntfy, so only that reaches the owner's phone;
 # "fyi" stays quiet in the inbox and "noise" is kept but never shown. A rewrite that fails falls back to a quiet,
-# readable copy and is retried (after 5 minutes, then less and less often, at most every 6 hours). The inbox reads the store beside ntfy's topics and shows a scheduled
-# job's runs as one row. GET /v1/readable/health reports the retry loop, the relay and what still waits.
+# readable copy and is retried (after 5 minutes, then less and less often, at most every 6 hours). A rewrite
+# that lands more than 6 hours after the notification never buzzes the phone, a held notification stops retrying after
+# 24 hours or 10 failed tries (its readable copy stays), a drained backlog leaves one quiet summary row, and a push that
+# is late but still allowed says when it happened (issue 51). The inbox reads the store beside ntfy's topics and shows
+# a scheduled job's runs as one row. GET /v1/readable/health reports the retry loop, the relay and what still waits.
 # The store's table and the inbox ids are the ones the owner-local front used, so a box that ran it keeps its rows,
 # marks and unread count when it moves to this release. With the switch off none of this runs.
 import hashlib
@@ -19,8 +22,13 @@ ROUTER_URL = os.environ.get("WIZARD_ROUTER_URL", "").rstrip("/")
 ROUTER_GRANT = os.environ.get("WIZARD_ROUTER_GRANT", "")
 GRANTS_FILE = os.environ.get("WIZARD_GRANTS_FILE", "/wizard/grants.json")
 READABLE_FEATURE = "readable"           # wizard.md requires.models.readable
-# A retried rewrite of something older than this never buzzes the phone: it stays in the inbox, marked as needing you.
-READABLE_PUSH_MAX_AGE = float(os.environ.get("READABLE_PUSH_MAX_AGE_H", "24") or 24) * 3600
+# A rewrite that finishes this long after the notification never buzzes the phone: it stays in the inbox, marked as
+# needing you, with its own time.
+READABLE_PUSH_MAX_AGE = float(os.environ.get("READABLE_PUSH_MAX_AGE_H", "6") or 6) * 3600
+READABLE_LATE_S = 15 * 60               # a push later than this says when it happened
+READABLE_GIVE_UP_S = 24 * 3600          # a held notification older than this stops retrying and keeps its fallback
+READABLE_MAX_ATTEMPTS = 10              # ... and so does one that failed this many times
+READABLE_DRAIN_WINDOW_S = 3600          # notifications filed quietly within this of each other share one summary row
 READABLE_RETRY_S = 300                  # first retry after 5 minutes, then a quarter of the item's age, at most 6 hours
 READABLE_RETRY_MAX_S = 6 * 3600
 _READABLE_LOCK = threading.RLock()
@@ -203,12 +211,20 @@ def fallback_excerpt(text, sentences):
     return out[0].upper() + out[1:]
 
 
-def _deliver_readable(uid, payload, result, push=True):
+def _when(at):
+    t = time.gmtime(at)
+    return "%d %s %02d:%02d UTC" % (t.tm_mday, time.strftime("%b", t), t.tm_hour, t.tm_min)
+
+
+def _deliver_readable(uid, payload, result, push=True, at=None):
     """Publish a "needs you" rewrite to ntfy (the phone); anything else, or a late retry, stays a quiet store row."""
     if result["verdict"] != "needs_you" or not push:
         return {"id": uid, "event": "message", "time": int(time.time()), "topic": "inbox", "priority": 4 if result["verdict"] == "needs_you" else 1,
                 "sent": False, "pushed": False, **result}
-    clean = {"topic": payload.get("topic") or TOPIC, "title": result["title"], "message": result["body"], "priority": 4,
+    message = result["body"]
+    if at and time.time() - at > READABLE_LATE_S:
+        message += "\n\nHappened at %s." % _when(at)   # ntfy stamps the push time; say when it really happened
+    clean = {"topic": payload.get("topic") or TOPIC, "title": result["title"], "message": message, "priority": 4,
              "tags": payload.get("tags") or []}
     if str(payload.get("click", "")).startswith("https://"):
         clean["click"] = payload["click"]
@@ -235,6 +251,10 @@ def _rewrite_and_deliver(payload, uid=None, rewrite=None):
     uid = uid or "r-" + uuid.uuid4().hex
     with readable_db() as db:
         old = db.execute("SELECT * FROM updates WHERE id=?", (uid,)).fetchone()
+        try:
+            attempts = int((json.loads(old["receipt"] or "{}") if old else {}).get("attempts", 0))
+        except (ValueError, TypeError, AttributeError):
+            attempts = 0
         if old and old["sent"] and not old["pending"]:
             return json.loads(old["sent"])
         db.execute("INSERT OR IGNORE INTO updates VALUES (?,?,?,?,?,?,?,?)", (uid, int(time.time()), json.dumps(payload), "{}", "{}", 1, 0, ""))
@@ -247,23 +267,29 @@ def _rewrite_and_deliver(payload, uid=None, rewrite=None):
         result = validate_rewrite(result, payload)
     except Exception as error:
         result = fallback_rewrite(payload)
-        receipt = {**(receipt if isinstance(receipt, dict) else {}), "error": type(error).__name__, "reason": str(error)[:160]}
-        pending = 1
+        attempts += 1
+        receipt = {**(receipt if isinstance(receipt, dict) else {}), "error": type(error).__name__, "reason": str(error)[:160],
+                   "attempts": attempts}
+        # Give up after 24 hours or 10 tries: the readable fallback is what stays in the inbox.
+        pending = 0 if attempts >= READABLE_MAX_ATTEMPTS or time.time() - at >= READABLE_GIVE_UP_S else 1
     # Keep the decision first: an ntfy outage never loses the original input.
     with readable_db() as db:
         db.execute("UPDATE updates SET result=?,receipt=?,pending=?,retry_at=? WHERE id=?",
                    (json.dumps(result), json.dumps(receipt), 1, int(time.time()) + _retry_delay(at), uid))
     previous = json.loads(old["sent"]) if old and old["sent"] else {}
+    late = time.time() - at >= READABLE_PUSH_MAX_AGE
     if previous.get("pushed") and result["verdict"] == "needs_you":
         sent = previous                          # already on the phone: a retry never pushes it twice
     else:
-        sent = _deliver_readable(uid, payload, result, push=time.time() - at < READABLE_PUSH_MAX_AGE)
+        sent = _deliver_readable(uid, payload, result, push=not late, at=at)
     with readable_db() as db:
         # A fallback is one quiet inbox row; its retry updates that same row.
         db.execute("UPDATE updates SET pending=?,sent=? WHERE id=?", (pending, json.dumps(sent), uid))
     print("notification rewrite: " + json.dumps({"id": uid, "verdict": result["verdict"], "pushed": sent["pushed"],
                                                  "pending": bool(pending), "receipt": receipt}), flush=True)
-    return {**sent, "rewrite_id": uid, "pending": bool(pending), "receipt": receipt}
+    # An alert that was filed quietly because it came too late; the retry loop counts these for one summary row.
+    held = late and not pending and result["verdict"] == "needs_you" and not sent.get("pushed")
+    return {**sent, "rewrite_id": uid, "pending": bool(pending), "receipt": receipt, "held": bool(held)}
 
 
 def readable_notify(payload):
@@ -421,17 +447,76 @@ def readable_expand_ids(ids, marks):
     return out
 
 
+def readable_settle_stale(now=None):
+    """Stop retrying everything held longer than 24 hours (also rows parked with a far-off retry time), without
+    calling the router or ntfy: each keeps its readable fallback as a quiet inbox row with its own time.
+    Returns how many of them were alerts filed without alerting."""
+    held = 0
+    with _READABLE_LOCK, readable_db() as db:
+        rows = db.execute("SELECT * FROM updates WHERE pending=1 AND at<=?",
+                          (int(now or time.time()) - READABLE_GIVE_UP_S,)).fetchall()
+        for row in rows:
+            try:
+                raw = json.loads(row["raw"])
+                result = json.loads(row["result"] or "{}")
+                sent = json.loads(row["sent"] or "{}")
+                receipt = json.loads(row["receipt"] or "{}")
+            except ValueError:
+                db.execute("UPDATE updates SET pending=0,retry_at=0 WHERE id=?", (row["id"],))
+                continue
+            if not isinstance(raw, dict):
+                raw = {}
+            if not isinstance(result, dict) or result.get("verdict") not in ("needs_you", "fyi", "noise"):
+                result = fallback_rewrite(raw)
+            if not isinstance(sent, dict) or not sent:
+                sent = _deliver_readable(row["id"], raw, result, push=False)
+            if result["verdict"] == "needs_you" and not sent.get("pushed"):
+                held += 1
+            receipt = dict(receipt if isinstance(receipt, dict) else {}, settled="stale")
+            db.execute("UPDATE updates SET result=?,receipt=?,pending=0,retry_at=0,sent=? WHERE id=?",
+                       (json.dumps(result), json.dumps(receipt), json.dumps(sent), row["id"]))
+    if rows:
+        print("notification rewrite: settled %d stale held notifications quietly" % len(rows), flush=True)
+    return held
+
+
+def readable_drain_summary(count):
+    """At most one quiet fyi row per drained backlog: notifications filed within an hour of each other add to it."""
+    if count <= 0:
+        return None
+    now = int(time.time())
+    with _READABLE_LOCK, readable_db() as db:
+        row = db.execute("SELECT id,raw FROM updates WHERE id LIKE 'r-drain-%' ORDER BY at DESC LIMIT 1").fetchone()
+        raw = json.loads(row["raw"]) if row else {}
+        if row and now - int(raw.get("updated", 0)) <= READABLE_DRAIN_WINDOW_S:
+            uid, total = row["id"], int(raw.get("count", 0)) + count
+        else:
+            uid, total = "r-drain-" + uuid.uuid4().hex, count
+        title = "Older notifications filed"
+        body = "%d older notification%s filed to your inbox without alerting. Nothing to do." % (
+            total, " was" if total == 1 else "s were")
+        raw = {"topic": "inbox", "title": title, "message": body, "tags": ["readable-drain"], "count": total, "updated": now}
+        result = {"verdict": "fyi", "title": title, "body": body}
+        sent = _deliver_readable(uid, raw, result, push=False)
+        db.execute("INSERT OR IGNORE INTO updates VALUES (?,?,?,?,?,?,?,?)", (uid, now, "{}", "{}", "{}", 0, 0, ""))
+        db.execute("UPDATE updates SET raw=?,result=?,sent=?,pending=0 WHERE id=?",
+                   (json.dumps(raw), json.dumps(result), json.dumps(sent), uid))
+    return uid
+
+
 def readable_retry_once(now=None):
+    held = readable_settle_stale(now)
     with readable_db() as db:
         rows = db.execute("SELECT id,raw FROM updates WHERE pending=1 AND retry_at<=? ORDER BY at DESC LIMIT 10",
                           (int(now or time.time()),)).fetchall()
     done = 0
     for row in rows:
         try:
-            rewrite_and_deliver(json.loads(row["raw"]), row["id"])
+            held += rewrite_and_deliver(json.loads(row["raw"]), row["id"]).get("held", False)
             done += 1
         except Exception as error:
             print("notification delivery retry: " + type(error).__name__, flush=True)
+    readable_drain_summary(held)
     return done
 
 
