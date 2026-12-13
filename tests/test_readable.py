@@ -115,17 +115,92 @@ class ReadableTests(unittest.TestCase):
         self.assertEqual([i["title"] for i in items], ["Report ready"])
         self.assertEqual(items[0]["id"], r["id"])                 # the same row, so its marks stay
 
-    def test_late_retry_never_buzzes(self):
-        self.on()
+    def seed(self, uid, age, result=None, sent=None, retry_at=0, receipt="{}"):
+        result = result or {"verdict": "fyi", "title": "Mac mini offline", "body": "The Mac mini is offline. Nothing to do."}
         with self.ns["readable_db"]() as db:
-            db.execute("INSERT INTO updates VALUES (?,?,?,?,?,?,?,?)", ("r-old", int(time.time()) - 3 * 86400,
-                       json.dumps({"topic": "wizard", "message": "Disk full"}), json.dumps({"verdict": "fyi", "title": "Disk", "body": "Disk. Nothing to do."}),
-                       "{}", 1, 0, json.dumps({"id": "r-old", "pushed": False})))
-        self.ns["router_rewrite"] = verdict("needs_you")
+            db.execute("INSERT INTO updates VALUES (?,?,?,?,?,?,?,?)", (uid, int(time.time()) - age,
+                       json.dumps({"topic": "wizard", "title": "Mac mini offline", "message": "Mac mini is offline, needs physical check"}),
+                       json.dumps(result), receipt, 1, retry_at, json.dumps(sent if sent is not None else {"id": uid, "pushed": False})))
+
+    def row(self, uid):
+        with self.ns["readable_db"]() as db:
+            return db.execute("SELECT * FROM updates WHERE id=?", (uid,)).fetchone()
+
+    def test_late_retry_never_buzzes(self):
+        """Issue 51 ask 5: a held row two days old, router answering again: nothing reaches ntfy, the row is settled."""
+        self.on()
+        self.seed("r-old", 2 * 86400)
+        calls = []
+        self.ns["router_rewrite"] = lambda p: calls.append(p) or verdict("needs_you")(p)
         self.ns["readable_retry_once"]()
         self.assertEqual(self.ntfy.msgs, [])
-        it = self.ns["inbox_items"]()["items"][0]
-        self.assertEqual((it["id"], it["priority"]), ("r-old", 4))
+        self.assertEqual(calls, [])                                  # past 24 hours: no more retries at all
+        self.assertEqual(self.row("r-old")["pending"], 0)
+        it = [i for i in self.ns["inbox_items"]()["items"] if i["id"] == "r-old"][0]
+        self.assertEqual(it["time"], self.row("r-old")["at"])          # its own time, not the drain's
+
+    def test_rewrite_after_six_hours_is_filed_quietly_with_one_summary(self):
+        self.on()
+        for n in range(12):                                          # held 7 to 18 hours, the router just came back
+            self.seed("r-%02d" % n, (7 + n) * 3600)
+        self.ns["router_rewrite"] = verdict("needs_you")
+        self.ns["readable_retry_once"]()                             # 10 a pass, like a box draining its backlog
+        self.ns["readable_retry_once"]()
+        self.assertEqual(self.ntfy.msgs, [])
+        with self.ns["readable_db"]() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM updates WHERE pending=1").fetchone()[0], 0)
+            drains = db.execute("SELECT * FROM updates WHERE id LIKE 'r-drain-%'").fetchall()
+        self.assertEqual(len(drains), 1)                             # at most one summary for the whole backlog
+        items = self.ns["inbox_items"]()["items"]
+        summary = [i for i in items if i["id"] == drains[0]["id"]][0]
+        self.assertEqual(summary["message"], "12 older notifications were filed to your inbox without alerting. Nothing to do.")
+        self.assertEqual(summary["priority"], 1)
+        held = [i for i in items if i["id"] == "r-00"][0]
+        self.assertEqual((held["priority"], held["time"]), (4, self.row("r-00")["at"]))   # still marked as needing you
+
+    def test_stale_backlog_settles_without_the_router(self):
+        """Older than 24 hours, also rows parked with a far-off retry time: settled quietly, fallback kept."""
+        self.on()
+        self.seed("r-parked", 30 * 86400, retry_at=4102444800,
+                  result={"verdict": "needs_you", "title": "Mac mini offline", "body": "Offline. What to do: check it."})
+        with self.ns["readable_db"]() as db:                         # stored but never rewritten
+            db.execute("INSERT INTO updates VALUES (?,?,?,?,?,?,?,?)", ("r-bare", int(time.time()) - 3 * 86400,
+                       json.dumps({"topic": "wizard", "title": "Report", "message": "The report is ready."}), "{}", "{}", 1, 0, ""))
+        def boom(payload):
+            raise AssertionError("router called")
+        self.ns["router_rewrite"] = boom
+        self.ns["readable_retry_once"]()
+        self.assertEqual(self.ntfy.msgs, [])
+        self.assertEqual((self.row("r-parked")["pending"], self.row("r-bare")["pending"]), (0, 0))
+        titles = {i["id"]: i["title"] for i in self.ns["inbox_items"]()["items"]}
+        self.assertEqual(titles["r-bare"], "Report")                 # the readable fallback, in the inbox
+        self.assertIn("r-parked", titles)
+        self.assertIn("1 older notification was filed", json.loads(self.row([k for k in titles if k.startswith("r-drain-")][0])["raw"])["message"])
+        self.assertEqual(json.loads(self.ns["readable_health"]("GET", "", "", {}, b"")[2])["pending"], 0)
+
+    def test_retries_stop_after_ten_failures(self):
+        self.on()
+        self.seed("r-flaky", 3600, receipt=json.dumps({"attempts": 9}))
+        def down(payload):
+            raise OSError("router down")
+        self.ns["router_rewrite"] = down
+        self.ns["readable_retry_once"]()
+        row = self.row("r-flaky")
+        self.assertEqual((row["pending"], json.loads(row["receipt"])["attempts"]), (0, 10))
+        self.assertTrue(self.ns["inbox_items"]()["items"])           # the fallback stays in the inbox
+
+    def test_late_push_says_when_it_happened(self):
+        self.on()
+        self.seed("r-late", 2 * 3600)
+        self.ns["router_rewrite"] = verdict("needs_you")
+        self.ns["readable_retry_once"]()
+        self.assertEqual(len(self.ntfy.msgs), 1)                     # under 6 hours late: still pushed
+        stamp = time.gmtime(self.row("r-late")["at"])
+        self.assertTrue(self.ntfy.msgs[0]["message"].endswith("\n\nHappened at %d %s %02d:%02d UTC." % (
+            stamp.tm_mday, time.strftime("%b", stamp), stamp.tm_hour, stamp.tm_min)))
+        self.ns["router_rewrite"] = verdict("needs_you")
+        self.ns["notify"]("Disk 97% full. Approve the new disk.", title="Disk")
+        self.assertNotIn("Happened at", self.ntfy.msgs[1]["message"])  # on time: no extra line
 
     def test_router_call_uses_grant_and_the_declared_feature(self):
         (self.data / "grants.json").write_text(json.dumps({"outgoing": {"slot:connection-router": "g-123"},
