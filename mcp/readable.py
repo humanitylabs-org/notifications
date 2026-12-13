@@ -75,7 +75,44 @@ def router_config():
             pass
     if not url or not grant:
         raise RuntimeError("connection not ready")
-    return str(url).rstrip("/"), str(grant)
+    return router_reachable_url(str(url).rstrip("/")), str(grant)
+
+
+ROUTER_HOST_FALLBACK = os.environ.get("WIZARD_ROUTER_HOST_FALLBACK", "host.docker.internal")
+
+
+def _resolves(host):
+    try:
+        socket.getaddrinfo(host, None)
+        return True
+    except (OSError, UnicodeError):
+        return False
+
+
+def router_reachable_url(url):
+    """The router's address as this container can reach it. A box whose router runs on the host network has no
+    `wizard-connection-router` name on the app's network (issue 52): then the same port on the host
+    (host.docker.internal, mapped to the host gateway in the compose file) is used instead."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if not host or not ROUTER_HOST_FALLBACK or _resolves(host) or not _resolves(ROUTER_HOST_FALLBACK):
+        return url
+    netloc = ROUTER_HOST_FALLBACK + (":%d" % parts.port if parts.port else "")
+    return urllib.parse.urlunsplit(parts._replace(netloc=netloc)).rstrip("/")
+
+
+def router_status():
+    """For the health answer: which router address rewrites use and whether its /health answers (no grant sent)."""
+    try:
+        url, _ = router_config()
+    except RuntimeError as e:
+        return {"url": None, "reachable": False, "error": str(e)}
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        with opener.open(url + "/health", timeout=4) as r:
+            return {"url": url, "reachable": 200 <= r.status < 300}
+    except (OSError, ValueError) as e:
+        return {"url": url, "reachable": False, "error": type(e).__name__}
 
 
 def read_router_stream(response):
@@ -588,7 +625,7 @@ def readable_health(method, path, query, headers, body):
     with readable_db() as db:
         pending = db.execute("SELECT COUNT(*) FROM updates WHERE pending=1").fetchone()[0]
     return _json(200, {"healthy": True, "enabled": True, "rewrite_retry_running": "notification-rewrite-retry" in names,
-                       "cron_relay_running": "cron-relay" in names, "pending": pending})
+                       "cron_relay_running": "cron-relay" in names, "pending": pending, "router": router_status()})
 
 
 ROUTES["/v1/readable/health"] = readable_health

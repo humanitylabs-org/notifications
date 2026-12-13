@@ -85,9 +85,18 @@ def up_addr():
         return UP_HOST
 
 
+UPSTREAM_PASSWORD_FILE = os.environ.get("UPSTREAM_PASSWORD_FILE", "")   # an engine locked to one publishing user
+UPSTREAM_USER = os.environ.get("UPSTREAM_USER", "") or "readable"
+
+
 def http(method, path, body=None, headers=None, timeout=60):
     url = "http://%s:%d%s" % (up_addr(), UP_PORT, path)
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    if method in ("POST", "PUT") and UPSTREAM_PASSWORD_FILE:
+        # Only when set (issue 52): the shipped engine has no logins and needs none; a box that locks it names the file.
+        with open(UPSTREAM_PASSWORD_FILE) as f:
+            secret = f.read().strip()
+        req.add_header("Authorization", "Basic " + base64.b64encode(("%s:%s" % (UPSTREAM_USER, secret)).encode()).decode())
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, r.read()
 

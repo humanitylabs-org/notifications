@@ -27,6 +27,8 @@ services:
       # Inbox: agent notes (wizard) and scheduled-job results (cron); read/flag/archive marks live in /data.
       INBOX_TOPICS: ${NOTIFY_TOPIC:-wizard},cron
       INBOX_STATE: /data/inbox.json
+      # A box that ran an owner-local front kept its state in the engine's folder: used in place when /data has none.
+      INBOX_LEGACY_DIR: /legacy-data
       # Phone notifications (the Wizard OS Android app's own connection, no Google push): only this Tailscale
       # login may read them when set; empty = any signed-in tailnet user, never another app on the box.
       PHONE_OWNER_LOGIN: ${PHONE_OWNER_LOGIN:-}
@@ -44,9 +46,18 @@ services:
       # Thumbnails: up to four host folders whose images notifications may show (MEDIA:<path> lines), each
       # mounted read-only at its own path. Unset = none.
       INBOX_MEDIA_ROOTS: ${INBOX_MEDIA_1:-}:${INBOX_MEDIA_2:-}:${INBOX_MEDIA_3:-}:${INBOX_MEDIA_4:-}
+      # Readable inbox rewrites: the Connection Router from /wizard/grants.json unless set here. A router on the host
+      # network is reached on the same port at host.docker.internal when its name does not resolve.
+      WIZARD_ROUTER_URL: ${WIZARD_ROUTER_URL:-}
+      # Only for an engine locked to one publishing user (Basic auth); the shipped engine needs neither.
+      UPSTREAM_PASSWORD_FILE: ${UPSTREAM_PASSWORD_FILE:-}
+      UPSTREAM_USER: ${UPSTREAM_USER:-}
+    extra_hosts:
+    - host.docker.internal:host-gateway
     volumes:
     - ${APP_SOURCE_DIR}:/app:ro
     - ${APP_DATA_DIR}/inbox:/data
+    - ${APP_DATA_DIR}/data:/legacy-data
     - ${HERMES_CRON_DIR:-${APP_DATA_DIR}/no-hermes-cron}:/hermes-cron:ro
     - ${INBOX_MEDIA_1:-${APP_DATA_DIR}/no-media-1}:${INBOX_MEDIA_1:-/no-media-1}:ro
     - ${INBOX_MEDIA_2:-${APP_DATA_DIR}/no-media-2}:${INBOX_MEDIA_2:-/no-media-2}:ro
