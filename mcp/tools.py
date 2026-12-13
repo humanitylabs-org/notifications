@@ -81,7 +81,9 @@ def notifications_recent(since="24h", limit=20):
     if not window or len(window) > 6 or not window[:-1].isdigit() or window[-1] not in "smhd":
         raise ValueError("since looks like 30m, 12h or 2d")
     cap = max(1, min(int(limit or 20), 100))
-    status, raw = http("GET", "/%s/json?poll=1&since=%s" % (urllib.parse.quote(TOPIC), window), timeout=20)
+    # ntfy takes s/m/h durations but answers 400 to days, so a day window goes as hours (2d -> 48h).
+    engine_since = "%dh" % (int(window[:-1]) * 24) if window[-1] == "d" else window
+    status, raw = http("GET", "/%s/json?poll=1&since=%s" % (urllib.parse.quote(TOPIC), engine_since), timeout=20)
     items = []
     for line in raw.decode("utf-8", "replace").splitlines():
         try:
