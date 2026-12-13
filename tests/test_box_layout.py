@@ -118,7 +118,7 @@ class BoxLayoutTests(unittest.TestCase):
         finally:
             ns["urllib"].request.build_opener = real
         self.assertEqual((status["url"], status["reachable"]), ("http://host.docker.internal:8802", False))
-        self.assertIn("WIZARD_ROUTER_BIND", status["hint"])
+        self.assertIn("Connection Router to 0.1.10", status["hint"])
 
     def test_publish_password_only_when_set(self):
         seen = []

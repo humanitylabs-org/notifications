@@ -57,6 +57,8 @@ services:
     volumes:
     - ${APP_SOURCE_DIR}:/app:ro
     - ${APP_DATA_DIR}/inbox:/data
+    # Read-write: an adopted store keeps writing inbox.json and switches.json there (issue 52). A fresh box never
+    # writes into it: the front uses it only when it holds an earlier front's state and /data holds none.
     - ${APP_DATA_DIR}/data:/legacy-data
     - ${HERMES_CRON_DIR:-${APP_DATA_DIR}/no-hermes-cron}:/hermes-cron:ro
     - ${INBOX_MEDIA_1:-${APP_DATA_DIR}/no-media-1}:${INBOX_MEDIA_1:-/no-media-1}:ro
