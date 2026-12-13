@@ -123,6 +123,37 @@ import threading
 
 INBOX = "/notifications/"
 STATE_FILE = os.environ.get("INBOX_STATE", "/data/inbox.json")
+# A box that ran an owner-local front kept that front's state in the engine's folder (${APP_DATA_DIR}/data, mounted
+# here at INBOX_LEGACY_DIR) instead of /data (issue 52). When that folder holds such state and /data holds none, the
+# front keeps using it in place: nothing is copied, moved or deleted, so the box keeps its rows, marks and unread count
+# (and could go back). Every other file beside the marks (readable store, relay, phone, switches) follows STATE_FILE.
+LEGACY_FRONT_FILES = ("inbox.json", "readable.sqlite3", "cron-relay.json")
+DATA_FILES = LEGACY_FRONT_FILES + ("switches.json", "phone.sqlite3", "sources.json", "routes.json")
+
+
+def adopted_state_file(state_file, legacy_dir):
+    data_dir = os.path.dirname(state_file) or "."
+    if not legacy_dir or os.path.realpath(legacy_dir) == os.path.realpath(data_dir):
+        return state_file
+    def has(folder, names):
+        return any(os.path.exists(os.path.join(folder, n)) for n in names)
+    if has(data_dir, DATA_FILES) or not has(legacy_dir, LEGACY_FRONT_FILES):
+        return state_file
+    path = os.path.join(legacy_dir, os.path.basename(state_file))
+    # The box already ran the readable inbox there: keep it on unless the owner chose otherwise (READABLE_SWITCH below).
+    sw = os.path.join(legacy_dir, "switches.json")
+    if os.path.exists(os.path.join(legacy_dir, "readable.sqlite3")) and not os.path.exists(sw):
+        try:
+            with open(sw + ".tmp", "w") as f:
+                json.dump({"readable-inbox": True, "_tried": {"readable-inbox": True}}, f)
+            os.replace(sw + ".tmp", sw)
+        except OSError as e:
+            print("adopt: could not keep the readable inbox on: %s" % e, flush=True)
+    print("adopt: using the earlier front's state in place at %s" % legacy_dir, flush=True)
+    return path
+
+
+STATE_FILE = adopted_state_file(STATE_FILE, os.environ.get("INBOX_LEGACY_DIR", ""))
 TOPICS = [t for t in os.environ.get("INBOX_TOPICS", TOPIC).split(",") if t.strip()]
 _lock = threading.Lock()
 
