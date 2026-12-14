@@ -31,6 +31,11 @@ view:
 switches:
   contract: wizard.app-switches/1
   path: /notifications/api/switches
+  # Cloud switches (wizard-os DECISIONS #118): off until the owner turns them on himself.
+  cloud:
+    readable-inbox:
+      sends: notification text
+      to: Connection Router readable route
 # Readable inbox (switch notifications:readable-inbox): each notification is rewritten in plain words through the
 # Connection Router (POST /v1/models/readable/run). Declaring it here is what lets the router run it.
 requires:
@@ -41,6 +46,7 @@ requires:
       tested_on: claude-sonnet-5
       swap: ask
       abilities: [text, streaming]
+      switch: readable-inbox
 ---
 
 # Notifications

@@ -196,8 +196,20 @@ def _sw_saved():
 
 
 def _owner_flips(saved):
+    """id -> {by, at}: who turned a switch on through the owner-only POST and when (unix seconds). Releases up to
+    2.29.0-wizard41 stored only the time as an ISO string; it still counts, by the owner."""
     d = saved.get("_on_by_owner")
-    return {k: v for k, v in d.items() if isinstance(v, str) and v} if isinstance(d, dict) else {}
+    out = {}
+    for k, v in (d.items() if isinstance(d, dict) else ()):
+        if isinstance(v, str) and v:
+            try:
+                v = {"by": "owner", "at": calendar.timegm(time.strptime(v, "%Y-%m-%dT%H:%M:%SZ"))}
+            except ValueError:
+                continue
+        if isinstance(v, dict) and isinstance(v.get("by"), str) and v["by"].strip() \
+                and isinstance(v.get("at"), int) and not isinstance(v.get("at"), bool) and v["at"] > 0:
+            out[k] = {"by": v["by"], "at": v["at"]}
+    return out
 
 
 def _saved_on(s, saved):
@@ -215,11 +227,16 @@ def switches_doc():
     tried = saved.get("_tried") if isinstance(saved.get("_tried"), dict) else {}
     votes = saved.get("_votes") if isinstance(saved.get("_votes"), dict) else {}
 
+    flips = _owner_flips(saved)
+
     def row(s):
         on = _saved_on(s, saved)
         vote = votes.get(s["id"])
-        return dict(s, on=on, tried=tried.get(s["id"]) is True or (on and not s.get("default")),
-                    vote=vote if vote in ("up", "down") else None)
+        out = dict(s, on=on, tried=tried.get(s["id"]) is True or (on and not s.get("default")),
+                   vote=vote if vote in ("up", "down") else None)
+        if s.get("cloud") and on:
+            out["owner_flip"] = flips[s["id"]]  # the App Manager's nightly check keeps an owner-flipped cloud switch on
+        return out
     return {"contract": SWITCHES_CONTRACT, "switches": [row(s) for s in SWITCHES]}
 
 
@@ -227,8 +244,8 @@ def switch_on(switch_id):
     return next((s["on"] for s in switches_doc()["switches"] if s["id"] == switch_id), False)
 
 
-def set_switch(switch_id, on=None, vote=False):
-    """Save a flip (`on`) or a vote ('up', 'down' or None; False leaves it alone)."""
+def set_switch(switch_id, on=None, vote=False, by="owner"):
+    """Save a flip (`on`) or a vote ('up', 'down' or None; False leaves it alone). `by`: the owner's login."""
     ids = {s["id"] for s in SWITCHES}
     with _sw_lock:
         old = _sw_saved()
@@ -240,7 +257,7 @@ def set_switch(switch_id, on=None, vote=False):
             saved[switch_id] = on
             if on:
                 tried[switch_id] = True
-                flips[switch_id] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                flips[switch_id] = {"by": by, "at": int(time.time())}
             else:
                 flips.pop(switch_id, None)
         if vote is None:
@@ -362,7 +379,8 @@ def switches_route(method, headers, body):
     if d["id"] not in {s["id"] for s in SWITCHES}:
         return _json(404, {"error": "No such switch", "code": "unknown_switch"})
     try:
-        return _json(200, set_switch(d["id"], on=d.get("on"), vote=d["vote"] if "vote" in d else False))
+        return _json(200, set_switch(d["id"], on=d.get("on"), vote=d["vote"] if "vote" in d else False,
+                                     by=(headers.get("tailscale-user-login") or "").strip().lower() or "owner"))
     except OSError:
         return _json(500, {"error": "storage_failure"})
 
