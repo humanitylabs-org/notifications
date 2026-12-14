@@ -99,12 +99,36 @@ class BoxLayoutTests(unittest.TestCase):
         self.assertEqual(saved, dict(written, **{"readable-inbox": False}))  # off on disk, nothing else lost
         ns["set_switch"]("readable-inbox", on=True)                      # the owner's own flip (owner-only POST)
         saved = json.loads((self.legacy / "switches.json").read_text())
-        self.assertRegex(saved["_on_by_owner"]["readable-inbox"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        flip = saved["_on_by_owner"]["readable-inbox"]
+        self.assertEqual(flip["by"], "owner")
+        self.assertAlmostEqual(flip["at"], time.time(), delta=60)
         ns = self.load()                                                 # a restart keeps the owner's choice
         self.assertTrue(ns["switch_on"]("readable-inbox"))
+        row = next(s for s in ns["switches_doc"]()["switches"] if s["id"] == "readable-inbox")
+        self.assertEqual(row["owner_flip"], flip)                        # the listing shows it (wam doctor keeps it on)
         ns["set_switch"]("readable-inbox", on=False)
         self.assertNotIn("_on_by_owner", json.loads((self.legacy / "switches.json").read_text()))
         self.assertFalse(self.load()["switch_on"]("readable-inbox"))
+
+    def test_an_owner_flip_from_an_older_release_is_still_the_owners(self):
+        seed_store(self.legacy)                                          # 2.29.0-wizard41 stored only the time
+        (self.legacy / "switches.json").write_text(json.dumps(
+            {"readable-inbox": True, "_on_by_owner": {"readable-inbox": "2026-12-14T07:00:00Z"}}))
+        ns = self.load()
+        self.assertTrue(ns["switch_on"]("readable-inbox"))
+        row = next(s for s in ns["switches_doc"]()["switches"] if s["id"] == "readable-inbox")
+        self.assertEqual(row["owner_flip"], {"by": "owner", "at": 1797231600})
+
+    def test_the_owner_only_post_records_who_turned_it_on(self):
+        seed_store(self.legacy)
+        ns = self.load()
+        headers = {"x-wizard-switch": "1", "sec-fetch-site": "same-origin", "host": "box.example.ts.net",
+                   "origin": "https://box.example.ts.net", "tailscale-user-login": "Owner@Example.com",
+                   "content-type": "application/json"}
+        ns["switches_route"]("POST", headers, json.dumps({"id": "readable-inbox", "on": True}).encode())
+        row = next(s for s in ns["switches_doc"]()["switches"] if s["id"] == "readable-inbox")
+        self.assertTrue(row["on"])
+        self.assertEqual(row["owner_flip"]["by"], "owner@example.com")
 
     def test_owner_choice_to_keep_the_switch_off_is_kept(self):
         seed_store(self.legacy)
