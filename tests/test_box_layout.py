@@ -63,20 +63,48 @@ class BoxLayoutTests(unittest.TestCase):
         ns["http"] = lambda *a, **k: (200, b"")                     # an empty engine
         return ns
 
-    def test_earlier_front_state_is_used_in_place_with_the_readable_inbox_kept_on(self):
+    def test_earlier_front_state_is_used_in_place_and_the_readable_inbox_stays_off(self):
         seed_store(self.legacy)
         before = (self.legacy / "readable.sqlite3").read_bytes()
         ns = self.load()
         self.assertEqual(ns["STATE_FILE"], str(self.legacy / "inbox.json"))
         self.assertEqual(ns["READABLE_DB"], str(self.legacy / "readable.sqlite3"))
         self.assertEqual(ns["CRON_STATE"], str(self.legacy / "cron-relay.json"))
-        self.assertTrue(ns["switch_on"]("readable-inbox"))
+        self.assertFalse(ns["switch_on"]("readable-inbox"))                 # issue 60: adoption never turns it on
+        self.assertFalse((self.legacy / "switches.json").exists())
+        ns["set_switch"]("readable-inbox", on=True)                       # the owner turns it on: the old rows are there
         d = ns["inbox_items"]()
         self.assertEqual((len(d["items"]), d["counts"]["unread"]), (5, 3))
         self.assertEqual((self.legacy / "readable.sqlite3").read_bytes(), before)   # nothing rewritten or moved
         self.assertEqual(sorted(p.name for p in self.data.iterdir()), [])        # and nothing written to /data
         ns["inbox_mark"](["r-old4"], read=True)
         self.assertTrue(json.loads((self.legacy / "inbox.json").read_text())["r-old4"]["read"])
+
+    def test_adoption_of_a_store_alone_leaves_the_cloud_switch_off(self):
+        (self.legacy / "readable.sqlite3").write_bytes(b"")         # the issue's case: only the store, no switches.json
+        ns = self.load()
+        self.assertEqual(ns["STATE_FILE"], str(self.legacy / "inbox.json"))
+        self.assertFalse(ns["switch_on"]("readable-inbox"))
+        self.assertFalse((self.legacy / "switches.json").exists())
+        sw = ns["switches_doc"]()["switches"][0]
+        self.assertEqual(sw["cloud"], {"sends": "notification text", "to": "Connection Router readable route"})
+
+    def test_unrecorded_on_is_reset_at_startup_and_an_owner_flip_survives(self):
+        seed_store(self.legacy)
+        written = {"readable-inbox": True, "_tried": {"readable-inbox": True}, "_votes": {"readable-inbox": "up"}}
+        (self.legacy / "switches.json").write_text(json.dumps(written))  # what an earlier update wrote
+        ns = self.load()
+        self.assertFalse(ns["switch_on"]("readable-inbox"))
+        saved = json.loads((self.legacy / "switches.json").read_text())
+        self.assertEqual(saved, dict(written, **{"readable-inbox": False}))  # off on disk, nothing else lost
+        ns["set_switch"]("readable-inbox", on=True)                      # the owner's own flip (owner-only POST)
+        saved = json.loads((self.legacy / "switches.json").read_text())
+        self.assertRegex(saved["_on_by_owner"]["readable-inbox"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        ns = self.load()                                                 # a restart keeps the owner's choice
+        self.assertTrue(ns["switch_on"]("readable-inbox"))
+        ns["set_switch"]("readable-inbox", on=False)
+        self.assertNotIn("_on_by_owner", json.loads((self.legacy / "switches.json").read_text()))
+        self.assertFalse(self.load()["switch_on"]("readable-inbox"))
 
     def test_owner_choice_to_keep_the_switch_off_is_kept(self):
         seed_store(self.legacy)
