@@ -140,15 +140,7 @@ def adopted_state_file(state_file, legacy_dir):
     if has(data_dir, DATA_FILES) or not has(legacy_dir, LEGACY_FRONT_FILES):
         return state_file
     path = os.path.join(legacy_dir, os.path.basename(state_file))
-    # The box already ran the readable inbox there: keep it on unless the owner chose otherwise (READABLE_SWITCH below).
-    sw = os.path.join(legacy_dir, "switches.json")
-    if os.path.exists(os.path.join(legacy_dir, "readable.sqlite3")) and not os.path.exists(sw):
-        try:
-            with open(sw + ".tmp", "w") as f:
-                json.dump({"readable-inbox": True, "_tried": {"readable-inbox": True}}, f)
-            os.replace(sw + ".tmp", sw)
-        except OSError as e:
-            print("adopt: could not keep the readable inbox on: %s" % e, flush=True)
+    # Adoption only points at the earlier state; it never writes a switch on (issue 60, DECISIONS #118).
     print("adopt: using the earlier front's state in place at %s" % legacy_dir, flush=True)
     return path
 
@@ -183,7 +175,8 @@ SWITCHES = [
     {"id": READABLE_SWITCH, "name": "Readable inbox",
      "description": "Every notification is rewritten in plain words and kept in the inbox; only what needs you buzzes "
                     "your phone. A scheduled job's runs share one row.",
-     "default": False, "issues": ["humanitylabs-org/notifications#45"]},
+     "default": False, "issues": ["humanitylabs-org/notifications#45"],
+     "cloud": {"sends": "notification text", "to": "Connection Router readable route"}},
 ]
 SWITCHES_CONTRACT = "wizard.app-switches/1"
 _sw_lock = threading.Lock()
@@ -202,13 +195,28 @@ def _sw_saved():
         return {}
 
 
+def _owner_flips(saved):
+    d = saved.get("_on_by_owner")
+    return {k: v for k, v in d.items() if isinstance(v, str) and v} if isinstance(d, dict) else {}
+
+
+def _saved_on(s, saved):
+    """A switch that sends personal data to a cloud (`cloud` in its entry) is on only when the owner turned it on
+    himself through the owner-only POST (recorded in `_on_by_owner`); an update, migration or adoption never can
+    (issue 60, wizard-os DECISIONS #118)."""
+    on = saved[s["id"]] if isinstance(saved.get(s["id"]), bool) else bool(s.get("default"))
+    if s.get("cloud") and on and s["id"] not in _owner_flips(saved):
+        return False
+    return on
+
+
 def switches_doc():
     saved = _sw_saved()
     tried = saved.get("_tried") if isinstance(saved.get("_tried"), dict) else {}
     votes = saved.get("_votes") if isinstance(saved.get("_votes"), dict) else {}
 
     def row(s):
-        on = saved[s["id"]] if isinstance(saved.get(s["id"]), bool) else bool(s.get("default"))
+        on = _saved_on(s, saved)
         vote = votes.get(s["id"])
         return dict(s, on=on, tried=tried.get(s["id"]) is True or (on and not s.get("default")),
                     vote=vote if vote in ("up", "down") else None)
@@ -227,10 +235,14 @@ def set_switch(switch_id, on=None, vote=False):
         saved = {k: v for k, v in old.items() if k in ids and isinstance(v, bool)}
         tried = {k: True for k, v in (old.get("_tried") or {}).items() if k in ids and v is True}
         votes = {k: v for k, v in (old.get("_votes") or {}).items() if k in ids and v in ("up", "down")}
+        flips = {k: v for k, v in _owner_flips(old).items() if k in ids}
         if isinstance(on, bool):
             saved[switch_id] = on
             if on:
                 tried[switch_id] = True
+                flips[switch_id] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            else:
+                flips.pop(switch_id, None)
         if vote is None:
             votes.pop(switch_id, None)
         elif vote in ("up", "down"):
@@ -239,11 +251,39 @@ def set_switch(switch_id, on=None, vote=False):
             saved["_tried"] = tried
         if votes:
             saved["_votes"] = votes
+        if flips:
+            saved["_on_by_owner"] = flips
         tmp = _sw_file() + ".tmp"
         with open(tmp, "w") as f:
             json.dump(saved, f)
         os.replace(tmp, _sw_file())
     return switches_doc()
+
+
+def cloud_switch_reset():
+    """Startup: a cloud switch saved on with no record of the owner's own flip (an earlier update wrote it, issue 60)
+    is written back off, so the box's file says what the app does. Everything else in the file is kept."""
+    with _sw_lock:
+        saved = _sw_saved()
+        reset = [s["id"] for s in SWITCHES if s.get("cloud") and saved.get(s["id"]) is True
+                 and s["id"] not in _owner_flips(saved)]
+        if not reset:
+            return []
+        for k in reset:
+            saved[k] = False
+        try:
+            tmp = _sw_file() + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(saved, f)
+            os.replace(tmp, _sw_file())
+        except OSError as e:
+            print("switches: could not save %s off (still treated as off): %s" % (", ".join(reset), e), flush=True)
+            return reset
+    print("switches: turned off %s: on without the owner's own choice; it sends data to a cloud" % ", ".join(reset), flush=True)
+    return reset
+
+
+cloud_switch_reset()
 
 
 _SW_LOCAL = {"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"}
