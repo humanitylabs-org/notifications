@@ -408,6 +408,15 @@ def _messages(since="all"):
     return out
 
 
+# A scheduled job's successful run that does not say it needs the owner arrives already read (issue 65): kept as
+# history in the inbox, never counted as unread. The owner can still mark it unread; a high-priority item never is.
+HISTORY_TAG = "history"
+
+
+def arrives_read(m):
+    return HISTORY_TAG in (m.get("tags") or []) and int(m.get("priority") or 3) < 4
+
+
 def inbox_items(view="inbox", limit=200):
     st = _load_state()
     readable = switch_on(READABLE_SWITCH)
@@ -422,7 +431,7 @@ def inbox_items(view="inbox", limit=200):
               "priority": m.get("priority", 3), "link": m.get("click", ""), "tags": tags,
               "source": "cron" if "cron" in tags else "agent",
               **({"from": item_app(tags)} if item_app(tags) else {}),
-              "read": bool(s.get("read")), "flag": bool(s.get("flag")), "archived": bool(s.get("archived"))}
+              "read": bool(s.get("read", arrives_read(m))), "flag": bool(s.get("flag")), "archived": bool(s.get("archived"))}
         if readable:
             it.update(details=m.get("details", ""), thread_title=m.get("thread_title", it["title"]))
         n = notes.get(m["id"])

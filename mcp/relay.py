@@ -5,9 +5,13 @@
 # - silent runs ([SILENT], "no change") post nothing;
 # - an identical failure alerts once, then at most once a day while it keeps failing; a changed error, or a
 #   failure that comes back after a success, alerts at once;
+# - a successful run arrives already read (tag HISTORY_TAG, kept as history, never counted as unread) unless the
+#   run says it needs the owner ([NEEDS_YOU], a needs_you status, or "needs you" / "action required" with no denial
+#   right before it: "No action required" is a plain success); such a run is posted unread at priority 4, never
+#   titled "Failed:" and never queued as a failure (cron_needs_owner, issue 65);
 # - dated outcomes are never merged (numbers and dates are kept), so each daily report is its own item;
 # - jobs listed in CRON_QUIET_JOBS (ids or names) never post a success (an app badge covers them); their
-#   failures still alert;
+#   failures and runs that need the owner still post;
 # - a post the server does not confirm is retried on the next pass; it never consumes the run.
 # The first pass on a box only looks back CRON_LOOKBACK_H hours, so installing never floods the inbox.
 #
@@ -122,6 +126,9 @@ def _section(text, name):
 
 
 _SILENT_LINE = re.compile(r"\[?\s*(SILENT|NO[_ ]REPLY|NO[_ ]CHANGE)\s*\]?[.!]?", re.I)
+# Hermes writes this placeholder as the Response of an empty agent turn (cron/scheduler.py run_job: an empty
+# final reply, or the "No reply" explainer it suppressed) and delivers nothing for it (issue 65).
+_EMPTY_TURN = "(no response generated)"
 
 
 def cron_silent(body):
@@ -129,7 +136,7 @@ def cron_silent(body):
     the whole answer, on its own first or last line, or opening it as "[SILENT] ...". Agents often add a short note
     before it ("Already logged.\n\n[SILENT]"); Hermes delivers nothing then, so neither may the inbox."""
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
-    if not lines:
+    if not lines or body.strip().lower() == _EMPTY_TURN:
         return True
     if body.upper().startswith(("[SILENT]", "[NO_REPLY]", "[NO REPLY]")):
         return True
@@ -147,8 +154,13 @@ def cron_summarize(text, job=None):
         body = err.strip("`\n ") or "The job failed."
     else:
         resp = _section(text, "Response")
-        body = resp or _section(text, "Script Output")
-        if not body:
+        has_resp = re.search(r"^## Response%s" % _EOL, text, re.M)
+        # An empty Response section is the agent's (empty) answer: never fall back to the prompt (issue 65).
+        if has_resp:                      # a failed run never goes quiet for having no reply
+            body = "The job failed." if failed and resp.lower() in ("", _EMPTY_TURN) else resp
+        else:
+            body = _section(text, "Script Output")
+        if not body and not has_resp:
             parts = re.split(r"^---%s" % _EOL, text, maxsplit=1, flags=re.M)
             body = parts[1] if len(parts) > 1 else text.split(status, 1)[-1] if status else ""
     body = body.strip()
@@ -161,10 +173,48 @@ def cron_summarize(text, job=None):
         # [CRON_FAILURE] marks their run failed.
         return failed, body
     head = body[:240].lower()
-    if re.search(r"\b(failed|failure|needs review|needs you|error|stale|not_started|action required)\b", head) and \
-            not re.search(r"\b(no|0) (failures|errors)\b|all monitored checks passed", head):
+    if _said(_FAIL_WORDS, head) and "all monitored checks passed" not in head:
         failed = True
     return failed, body
+
+
+# What a run says, decided in one place (issue 65). A word counts unless a denial stands right before it: "No action
+# required", "Nothing needs you", "0 errors", "no errors or failures", "nothing failed" are not said; "No connection,
+# backup failed" and "3 errors" are. Failure words make a run failed (today's lane: recovery, escalation); words that
+# ask for the owner never do (cron_needs_owner): they bring a success to him unread, without "Failed:".
+_FAIL_WORDS = re.compile(r"\b(failed|failures?|needs review|errors?|stale|not_started)\b"
+                         r"(?!-free|[ \t]*[:=]?[ \t]*(?:0|none)\b)")      # "error-free", "Errors: 0" are not said
+_NEEDS_WORDS = re.compile(r"\b(needs? (?:you|your)\b|action (?:is )?(?:required|needed)|requires? your|"
+                          r"(?:approval|decision|signature) (?:is )?(?:required|needed))")
+_DENIAL = re.compile(r"\b(?:no|not|0|zero|without|nothing|none|never|no one|nobody|"
+                     r"doesn't|does not|don't|do not|didn't|did not|won't|isn't|is not)[ \t]+"
+                     r"(?:(?:new|further|more|other|any|recent|immediate|urgent|else|here|today|that|which|yet)[ \t]+)?"
+                     r"(?:[\w-]+,?[ \t]+(?:or|and|nor)[ \t]+)?\Z")
+
+
+def _said(words, text):
+    """True when `text` says one of `words` without a denial right before it."""
+    text = text.lower().replace("\u2019", "'")
+    return any(not _DENIAL.search(text[:m.start()]) for m in words.finditer(text))
+
+
+_NEEDS_MARK = re.compile(r"\[\s*NEEDS[_ ](?:YOU|OWNER)\s*\][.!:]?", re.I)
+
+
+def cron_needs_owner(raw, body):
+    """(needs, body without the marker) for a run that did not fail: the run says the owner must act. Its reply opens or
+    ends with [NEEDS_YOU] (or [NEEDS_OWNER]), Hermes' status says needs_you, or its opening says it in words that no
+    denial cancels ("Needs you: approve the renewal", "The card expired: action required")."""
+    lines = body.strip().splitlines()
+    first, last = (lines[0].strip(), lines[-1].strip()) if lines else ("", "")
+    m = _NEEDS_MARK.match(first)
+    if m:
+        rest = (first[m.end():].strip() + "\n" + "\n".join(lines[1:])).strip()
+        return True, rest or body.strip()
+    if _NEEDS_MARK.fullmatch(last):
+        return True, "\n".join(lines[:-1]).strip() or body.strip()
+    status = (re.search(r"^\*\*Status:\*\*[ \t]*(.+)", raw, re.M) or [None, ""])[1].strip().lower()
+    return bool(re.search(r"\bneeds[_ -](you|owner)\b", status) or _said(_NEEDS_WORDS, body[:240])), body
 
 
 NOTIFIED_DIR = "wizard-notified"
@@ -290,6 +340,9 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
                 done.add(key)
                 continue
             failed, body = s
+            needs = False
+            if not failed:                         # a success that asks for the owner reaches him unread
+                needs, body = cron_needs_owner(raw, body)
             name = names.get(job) or (re.search(r"^# Cron Job: (.+)", raw, re.M) or [0, job])[1]
             if failed and failures_off and not body.startswith(("\u26a0", "\U0001f6a8")):
                 skipped += 1                       # the recovery lane owns it; the owner hears only its outcome
@@ -313,7 +366,7 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
                 skipped += 1
                 done.add(key)
                 continue
-            if not failed and (job.lower() in CRON_QUIET or str(name).strip().lower() in CRON_QUIET):
+            if not failed and not needs and (job.lower() in CRON_QUIET or str(name).strip().lower() in CRON_QUIET):
                 quiet_days.setdefault(fn[:10], key)
                 skipped += 1
                 done.add(key)
@@ -325,8 +378,10 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
                 continue
             when = time.strftime("%d %b %H:%M UTC", time.gmtime(mt))
             try:
-                ok = post(("Failed: " if failed else "") + str(name), "%s\n\n%s" % (body, when),
-                          4 if failed or responder else 2, ["cron", "warning" if failed or responder else "clock"] + _app_tags(job, name))
+                urgent = failed or responder or needs
+                ok = post(("Failed: " if failed else "") + str(name), "%s\n\n%s" % (body, when), 4 if urgent else 2,
+                          ["cron", "warning" if failed or responder else "bell" if needs else "clock"]
+                          + _app_tags(job, name) + ([] if urgent else [HISTORY_TAG]))
             except OSError:
                 ok = False
             if not ok:

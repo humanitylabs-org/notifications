@@ -70,6 +70,88 @@ class RelayTests(unittest.TestCase):
             self.add("job1", f"s{i}.md", run_md(response=r), self.t0 + i)
         self.assertEqual(self.run_once()["sent"], 0); self.assertEqual(self.posts, [])
 
+    def hermes_doc(self, response, prompt="Check the meter.\n\n---\n\n## Script Output\n\nmeter 1234"):
+        # Hermes' own run document (cron/scheduler.py run_job): framed prompt, then the framed response.
+        return ("# Cron Job: Backup check\n\n**Job ID:** job1\n**Run Time:** 2026-12-15 04:00:00\n**Schedule:** every 1h\n\n"
+                "**Prompt Characters:** %d\n## Prompt\n\n%s\n\n**Response Characters:** %d\n## Response\n\n%s\n"
+                % (len(prompt), prompt, len(response), response))
+
+    def test_empty_agent_turn_posts_nothing(self):
+        # Issue 65: Hermes logs an empty turn as "(No response generated)" and delivers nothing; nor may the inbox.
+        for i, r in enumerate(("(No response generated)", "", "  (No response generated)  \n", "\n\n")):
+            self.add("job1", f"e{i}.md", self.hermes_doc(r), self.t0 + i)
+        self.assertEqual(self.run_once(), {"sent": 0, "skipped": 4}); self.assertEqual(self.posts, [])
+        self.add("job1", "real.md", self.hermes_doc("Meter reading 1234 kWh."), self.t0 + 10)
+        self.assertEqual(self.run_once()["sent"], 1)
+        self.assertEqual(self.posts[0][1].split("\n\n")[0], "Meter reading 1234 kWh.")
+
+    def test_success_arrives_read_unless_it_needs_the_owner(self):
+        # Issue 65: a success is kept as read history; a failure or a "needs you" reply is a new unread item.
+        self.add("job1", "ok.md", self.hermes_doc("Hourly run finished: nothing needs James. Nothing needed from you."), self.t0)
+        self.add("job1", "need.md", self.hermes_doc("The card expired: needs you to approve the renewal."), self.t0 + 1)
+        self.add("job1", "bad.md", run_md(status="error", error="disk full"), self.t0 + 2)
+        self.run_once()
+        tags = {m[:12]: t for _, m, _, t in self.posts}
+        self.assertIn("history", tags["Hourly run f"])
+        self.assertNotIn("history", tags["The card exp"]); self.assertNotIn("history", tags["disk full\n\n1"])
+        ns = self.ns
+        msgs = [{"id": "a%d" % i, "time": i, "title": t, "message": m, "priority": pr, "tags": tg}
+                for i, (t, m, pr, tg) in enumerate(self.posts)]
+        ns["_messages"] = lambda since="all": list(msgs)
+        ns["STATE_FILE"] = str(self.root / "inbox.json")
+        items = {i["message"][:12]: i for i in ns["inbox_items"]()["items"]}
+        self.assertTrue(items["Hourly run f"]["read"])
+        self.assertFalse(items["The card exp"]["read"]); self.assertFalse(items["disk full\n\n1"]["read"])
+        self.assertEqual(ns["inbox_items"]()["counts"]["unread"], 2)
+        ns["inbox_mark"](["a0"], read=False)            # the owner can still mark it unread
+        self.assertEqual(ns["inbox_items"]()["counts"]["unread"], 3)
+
+    def test_nothing_needed_receipts_are_read_history_not_failures(self):
+        # Issue 65: a receipt that says nothing is needed is a plain success, whatever words it denies.
+        for i, r in enumerate(("Backup done. No action required.", "All good today. Nothing needs you today.",
+                               "Swept 12 messages. Nothing needed from you.", "No errors or failures today.",
+                               "Errors: 0, warnings: 2", "Nothing here needs your attention.", "No further action needed.",
+                               "0 failed, 12 ok", "Ran error-free.", "Nothing failed.")):
+            self.add("job1", f"ok{i}.md", self.hermes_doc(r), self.t0 + i)
+        self.assertEqual(self.run_once()["sent"], 10)
+        self.assertEqual({(t, p, "history" in tg) for t, _, p, tg in self.posts}, {("Backup check", 2, True)})
+
+    def test_real_failures_keep_failing(self):
+        for i, r in enumerate(("No connection, backup failed", "Couldn't log in to the bank: authentication failed",
+                               "Sync not completed: 3 errors", "Index is stale since Monday")):
+            self.add("job1", f"f{i}.md", self.hermes_doc(r), self.t0 + i * 60)
+        self.run_once()
+        self.assertEqual([(t, p) for t, _, p, _ in self.posts], [("Failed: Backup check", 4)] * 4)
+
+    def test_run_that_needs_the_owner_is_unread_but_not_a_failure(self):
+        cases = {"n0.md": "Needs you: the invoice from Acme must be approved by you today.",
+                 "n1.md": "Payment pending. Action required: approve it.",
+                 "n2.md": "[NEEDS_YOU]\nRenew the passport by Friday.", "n3.md": "Report written.\n\n[NEEDS_YOU]"}
+        for i, (fn, r) in enumerate(sorted(cases.items())):
+            self.add("job1", fn, self.hermes_doc(r), self.t0 + i)
+        self.run_once()
+        self.assertEqual([(t, p, tg) for t, _, p, tg in self.posts], [("Backup check", 4, ["cron", "bell"])] * 4)
+        self.assertEqual(self.posts[2][1].split("\n\n")[0], "Renew the passport by Friday.")   # marker taken out
+        self.assertEqual(self.posts[3][1].split("\n\n")[0], "Report written.")
+
+    def test_needs_the_owner_reaches_him_with_a_responder_and_in_a_quiet_job(self):
+        self.responder_box()
+        self.add("job1", "1.md", self.hermes_doc("Needs you: approve the renewal."), self.t0)
+        self.add("morning", "2.md", self.hermes_doc("[NEEDS_YOU] Pick a date for the dentist."), self.t0 + 1)
+        self.add("morning", "3.md", self.hermes_doc("Your briefing is ready. Nothing needs you."), self.t0 + 2)
+        self.run_once()
+        self.assertEqual([(t, p) for t, _, p, _ in self.posts], [("Backup check", 4), ("Morning briefing", 4)])
+        self.assertEqual(self.openf(), {})              # not queued as a failure for the agent
+
+    def test_failed_run_with_empty_reply_still_alerts(self):
+        for i, r in enumerate(("", "(No response generated)")):
+            self.add("job1", f"f{i}.md", run_md(status="failed", response="x").replace("x", r), self.t0 + i * 600)
+        self.run_once()
+        self.assertEqual([(t, m.split("\n\n")[0]) for t, m, _, _ in self.posts], [("Failed: Backup check", "The job failed.")])
+        self.add("job1", "g.md", self.hermes_doc("").replace("**Job ID:**", "## Error\n\n```\nboom\n```\n\n**Job ID:**"), self.t0 + 1200)
+        self.run_once()
+        self.assertEqual(self.posts[-1][:2][0], "Failed: Backup check"); self.assertIn("boom", self.posts[-1][1])
+
     def test_marker_mid_sentence_still_posts(self):
         self.add("job1", "m.md", run_md(response="Buyer asked whether to stay [SILENT] on price; reply drafted."), self.t0)
         self.assertEqual(self.run_once()["sent"], 1)
@@ -216,8 +298,8 @@ class RelayTests(unittest.TestCase):
         self.add("morning", "2026-10-24_02-00-00.md", run_md(status="failed", error="boom"), self.t0)
         ns["cron_relay_once"](str(self.cron), self.state, self.post, time.time())
         tags = {p[0]: p[3] for p in self.posts}
-        self.assertEqual(tags["Backup check"], ["cron", "clock", "app:backup"])
-        self.assertEqual(tags["Demo"], ["cron", "clock"])                       # unlisted: the agent's own
+        self.assertEqual(tags["Backup check"], ["cron", "clock", "app:backup", "history"])
+        self.assertEqual(tags["Demo"], ["cron", "clock", "history"])                       # unlisted: the agent's own
         self.assertEqual(tags["Failed: Morning briefing"], ["cron", "warning", "app:morning-report"])  # by name
 
     def test_escalation_keeps_the_app_tag(self):
