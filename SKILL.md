@@ -29,6 +29,8 @@ When the owner has "Agent checks alerts first" on, an alert that needs them wait
 
 The app forwards the agent's scheduled-job (cron) results to the inbox by itself once its "Hermes scheduled jobs folder" setting points at the agent's cron folder (for example `/home/<user>/.hermes/cron`). Silent runs post nothing; an unchanged failure alerts once, then once a day; a changed error or a failure after a success alerts at once. Jobs named in "Jobs to keep quiet when they succeed" post only their failures. "Which app each job is about" (`job=app` pairs) lists a job's results under that app instead of under the agent. Don't `notify` again for a job result the relay already posted. A scheduled job that calls `notify` itself needs no `[SILENT]` reply: the relay sees that run already told the owner and does not post its final reply too.
 
+When the owner has "Only scheduled runs that need you" on (switch `quiet-cron-successes`), a successful run is kept as read history and never reaches the unread inbox, unless it needs the owner. Then put `[NEEDS_YOU]` on the first line of the reply (or alone on its last line), followed by the one thing they must do: that run reaches them as "needs you". Use it only for a decision, an approval, money, access or a physical action; a run that only reports "done, nothing needed" never carries it. Failures still go the usual way (your failure responder first).
+
 ## When to notify
 
 - They asked: "tell me when…", "let me know if…", "ping me when it's done".

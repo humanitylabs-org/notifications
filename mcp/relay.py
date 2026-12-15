@@ -32,6 +32,14 @@
 # note made during that run (after the job's previous run ended, before this one's file) is left out; its
 # notification already said it. Failures, script-only runs and every run without such a note post as before, and
 # notifications from chats or apps never write a note, so they can never silence a run.
+#
+# Quiet successes (switch notifications:quiet-cron-successes, issue 66): a successful run reaches the unread inbox
+# only when the run itself says the owner must act: a [NEEDS_YOU] line opening or ending its reply, or a Hermes
+# status that says needs_you. That run is posted as "needs you" (priority 4). Every other success ("snapshot ok",
+# "nothing needed from you", a copy of what the agent already said in its thread) is kept as read history: published
+# at ntfy's lowest priority (no sound), straight to ntfy (no rewrite, no alert check) and marked read at once.
+# Failures, the failure responder, escalations, CRON_QUIET_JOBS and runs that called notify work as before.
+# With the switch off nothing changes.
 import hashlib
 import re
 
@@ -56,6 +64,14 @@ def _job_apps(raw):
         if job and APP_ID_RX.fullmatch(app):
             out[job] = app
     return out
+
+
+QUIET_CRON_SWITCH = "quiet-cron-successes"
+SWITCHES.append({"id": QUIET_CRON_SWITCH, "name": "Only scheduled runs that need you",
+                 "description": "A scheduled job that finished fine no longer adds an unread item: it is kept, already "
+                                "read, in that job's history. Only a run that says it needs you ([NEEDS_YOU]) and "
+                                "failures reach your inbox.",
+                 "default": False, "issues": ["humanitylabs-org/notifications#66"]})
 
 
 CRON_JOB_APPS = _job_apps(os.environ.get("CRON_JOB_APPS", ""))
@@ -167,6 +183,49 @@ def cron_summarize(text, job=None):
     return failed, body
 
 
+_NEEDS_MARK = re.compile(r"\[\s*NEEDS[_ ](?:YOU|OWNER)\s*\][.!:]?", re.I)
+
+
+def cron_needs_owner(raw, body):
+    """(needs, body without the marker): the run says the owner must act. Its reply opens or ends with [NEEDS_YOU]
+    (or [NEEDS_OWNER]) on its own line, or Hermes' status says needs_you / needs_owner. A marker mid-sentence is
+    just words."""
+    lines = body.strip().splitlines()
+    first, last = (lines[0].strip(), lines[-1].strip()) if lines else ("", "")
+    status = (re.search(r"^\*\*Status:\*\*[ \t]*(.+)", raw, re.M) or [None, ""])[1].strip().lower()
+    by_status = bool(re.search(r"\bneeds[_ -](you|owner)\b", status))
+    m = _NEEDS_MARK.match(first)
+    if m:
+        rest = (first[m.end():].strip() + "\n" + "\n".join(lines[1:])).strip()
+        return True, rest or body.strip()
+    if _NEEDS_MARK.fullmatch(last):
+        return True, "\n".join(lines[:-1]).strip() or body.strip()
+    return by_status, body
+
+
+def _hermes_failed(raw):
+    return bool(_section(raw, "Error")) or bool(re.search(r"^\*\*Status:\*\*[ \t]*(error|failed|blocked)", raw, re.M | re.I))
+
+
+def _cron_keep_read(title, message, tags):
+    """Quiet success (issue 66): kept in the inbox as read history, never a buzz or an unread count. True once ntfy
+    has it; the read mark follows at once (a failed mark leaves it unread, never lost)."""
+    payload = {"topic": CRON_TOPIC, "title": title[:250], "message": message[:3800], "priority": 1, "tags": tags}
+    status, raw = http("POST", "/", json.dumps(payload).encode(), {"Content-Type": "application/json"}, timeout=20)
+    if status != 200:
+        return False
+    try:
+        mid = json.loads(raw).get("id")
+    except ValueError:
+        mid = None
+    if isinstance(mid, str) and mid:
+        try:
+            inbox_mark([mid], read=True)
+        except (OSError, ValueError) as e:
+            print("cron relay: kept %s but could not mark it read: %s" % (mid, e), flush=True)
+    return True
+
+
 NOTIFIED_DIR = "wizard-notified"
 
 
@@ -229,11 +288,12 @@ def _cron_post(title, message, priority, tags):
     return status == 200
 
 
-def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
-    """One pass. Returns {"sent", "skipped"} (or {"off": reason})."""
+def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None, keep=None):
+    """One pass. Returns {"sent", "skipped"} (or {"off": reason}); with quiet successes on also "kept"."""
     cron_dir = cron_dir or CRON_DIR
     state_path = state_path or CRON_STATE
     post = post or _cron_post
+    keep = keep or _cron_keep_read
     out_dir = os.path.join(cron_dir, "output")
     if not os.path.isdir(out_dir):
         return {"off": "no cron output folder at %s" % out_dir}
@@ -250,6 +310,8 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
         names = _job_names(cron_dir)
         to_agent = _route_to_agent(cron_dir)
         failures_off = _failures_off(state_path)
+        quiet_ok = switch_on(QUIET_CRON_SWITCH)
+        kept = 0
         failures_path = os.path.join(os.path.dirname(state_path) or ".", "cron-failures.json")
         open_f = _read_json(failures_path, {}) if to_agent else {}
         files = []
@@ -291,6 +353,11 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
                 continue
             failed, body = s
             name = names.get(job) or (re.search(r"^# Cron Job: (.+)", raw, re.M) or [0, job])[1]
+            needs = False
+            if quiet_ok and not _hermes_failed(raw):
+                needs, marked = cron_needs_owner(raw, body)
+                if needs:                              # the run asks for the owner: not a failure for the agent's lane
+                    failed, body = False, marked
             if failed and failures_off and not body.startswith(("\u26a0", "\U0001f6a8")):
                 skipped += 1                       # the recovery lane owns it; the owner hears only its outcome
                 done.add(key)
@@ -324,9 +391,20 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
                 done.add(key)
                 continue
             when = time.strftime("%d %b %H:%M UTC", time.gmtime(mt))
+            if quiet_ok and not failed and not responder and not needs:
+                try:
+                    ok = keep(str(name), "%s\n\n%s" % (body, when), ["cron", "clock"] + _app_tags(job, name))
+                except OSError:
+                    ok = False
+                if not ok:
+                    break                          # retried next pass, like a post
+                done.add(key)
+                kept += 1
+                continue
             try:
                 ok = post(("Failed: " if failed else "") + str(name), "%s\n\n%s" % (body, when),
-                          4 if failed or responder else 2, ["cron", "warning" if failed or responder else "clock"] + _app_tags(job, name))
+                          4 if failed or responder or needs else 2,
+                          ["cron", "warning" if failed or responder else "bell" if needs else "clock"] + _app_tags(job, name))
             except OSError:
                 ok = False
             if not ok:
@@ -344,7 +422,7 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
         with open(tmp, "w") as f:
             json.dump({"since": since, "done": keep, "failure_alerts": alerts, "quiet_days": quiet_days}, f)
         os.replace(tmp, state_path)
-        return {"sent": sent, "skipped": skipped}
+        return dict({"sent": sent, "skipped": skipped}, **({"kept": kept} if quiet_ok else {}))
 
 
 def _escalate(open_f, ack, post, now):
@@ -373,8 +451,8 @@ def _cron_loop():
     while True:
         try:
             r = cron_relay_once()
-            if r.get("sent"):
-                print("cron relay: sent %d, skipped %d" % (r["sent"], r["skipped"]), flush=True)
+            if r.get("sent") or r.get("kept"):
+                print("cron relay: sent %d, kept read %d, skipped %d" % (r["sent"], r.get("kept", 0), r["skipped"]), flush=True)
         except Exception as e:                     # never take the front down; try again next pass
             print("cron relay error: %s: %s" % (type(e).__name__, e), flush=True)
         time.sleep(CRON_EVERY)
