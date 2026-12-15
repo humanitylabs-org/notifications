@@ -154,15 +154,16 @@ def cron_silent(body):
 
 _FAIL_WORDS = re.compile(r"\b(failed|failure|failures|error|errors|stale|not_started)\b")
 _NEEDS_WORDS = re.compile(r"\b(needs you|needs your \w+|requires your \w+|action required|needs review)\b")
-_NEGATION = re.compile(r"\b(no|not|nothing|none|never|zero|0|without|nobody)\b|n't\b")
+# A denial counts only right before the word, at most one word between ("nothing needs you", "no new errors"):
+# "No connection, backup failed" and "Couldn't log in: authentication failed" stay failures.
+_NEGATION = re.compile(r"(\b(no|not|nothing|none|never|zero|0|without|nobody)|n't)[ \t]+(\w+[ \t]+)?\Z")
 
 
 def _said(head, words):
     """True when `head` (lower case) says one of `words` and the same sentence doesn't deny it just before
     ("Nothing needs you today", "No action required", "0 errors")."""
     for m in words.finditer(head):
-        before = re.split(r"[.!?;\n]", head[:m.start()])[-1][-40:]
-        if not _NEGATION.search(before):
+        if not _NEGATION.search(head[:m.start()]):
             return True
     return False
 
@@ -310,12 +311,12 @@ def _cron_post(title, message, priority, tags):
     return status == 200
 
 
-def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None, keep=None):
+def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None, keep_read=None):
     """One pass. Returns {"sent", "skipped"} (or {"off": reason}); with quiet successes on also "kept"."""
     cron_dir = cron_dir or CRON_DIR
     state_path = state_path or CRON_STATE
     post = post or _cron_post
-    keep = keep or _cron_keep_read
+    keep_read = keep_read or _cron_keep_read
     out_dir = os.path.join(cron_dir, "output")
     if not os.path.isdir(out_dir):
         return {"off": "no cron output folder at %s" % out_dir}
@@ -402,7 +403,7 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None, keep=No
                 skipped += 1
                 done.add(key)
                 continue
-            if not failed and (job.lower() in CRON_QUIET or str(name).strip().lower() in CRON_QUIET):
+            if not failed and not needs and (job.lower() in CRON_QUIET or str(name).strip().lower() in CRON_QUIET):
                 quiet_days.setdefault(fn[:10], key)
                 skipped += 1
                 done.add(key)
@@ -415,7 +416,7 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None, keep=No
             when = time.strftime("%d %b %H:%M UTC", time.gmtime(mt))
             if quiet_ok and not failed and not responder and not needs:
                 try:
-                    ok = keep(str(name), "%s\n\n%s" % (body, when), ["cron", "clock"] + _app_tags(job, name))
+                    ok = keep_read(str(name), "%s\n\n%s" % (body, when), ["cron", "clock"] + _app_tags(job, name))
                 except OSError:
                     ok = False
                 if not ok:

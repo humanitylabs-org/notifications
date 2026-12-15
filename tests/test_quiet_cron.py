@@ -89,6 +89,23 @@ class QuietCronTests(unittest.TestCase):
         r = self.run_once()
         self.assertEqual(self.posts, []); self.assertEqual(r["kept"], 6)
 
+    def test_on_real_failures_with_a_negation_earlier_stay_failures(self):
+        self.on()
+        for i, r in enumerate(("Couldn't log in to the bank: authentication failed",
+                               "No connection, backup failed", "Sync not completed: 3 errors")):
+            self.add("job1", "f%d.md" % i, run_md(response=r), self.t0 + i)
+        self.run_once()
+        self.assertEqual([(p[0], p[2]) for p in self.posts], [("Failed: Hourly check", 4)] * 3)
+
+    def test_on_a_quiet_job_that_needs_the_owner_still_reaches_him(self):
+        self.on()
+        self.add("morning", "m.md", run_md(response="Good morning."), self.t0)
+        self.add("morning", "n.md", run_md(response="[NEEDS_YOU]\nYour flight moved to 7:05; confirm the new seat."), self.t0 + 1)
+        self.add("morning", "o.md", run_md(response="Action required: renew the passport."), self.t0 + 2)
+        self.run_once()
+        self.assertEqual([(p[0], p[2]) for p in self.posts], [("Morning briefing", 4)] * 2)
+        self.assertEqual(self.kept, [])
+
     def test_on_words_that_ask_for_the_owner_reach_him(self):
         self.on()
         self.add("job1", "a.md", run_md(response="Action required: renew the domain before Friday."), self.t0)
