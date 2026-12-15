@@ -34,11 +34,14 @@
 # notifications from chats or apps never write a note, so they can never silence a run.
 #
 # Quiet successes (switch notifications:quiet-cron-successes, issue 66): a successful run reaches the unread inbox
-# only when the run itself says the owner must act: a [NEEDS_YOU] line opening or ending its reply, or a Hermes
-# status that says needs_you. That run is posted as "needs you" (priority 4). Every other success ("snapshot ok",
-# "nothing needed from you", a copy of what the agent already said in its thread) is kept as read history: published
-# at ntfy's lowest priority (no sound), straight to ntfy (no rewrite, no alert check) and marked read at once.
-# Failures, the failure responder, escalations, CRON_QUIET_JOBS and runs that called notify work as before.
+# only when the run itself says the owner must act: a [NEEDS_YOU] line opening or ending its reply, a Hermes status
+# that says needs_you, or a reply that opens with a heading asking for him ("Action required: ..."). That run is
+# posted as "needs you" (priority 4). Words elsewhere are never guessed at: "Nothing needs you" and "No action
+# required" are not a failure and not a needs-you. Every other success ("snapshot ok", "nothing needed from you", a
+# copy of what the agent already said in its thread) is kept as read history: published at ntfy's lowest priority
+# (no sound), straight to ntfy (no rewrite, no alert check) and marked read at once. Failures (Hermes' Error/Status,
+# [CRON_FAILURE], failure words such as "backup failed"), the failure responder, escalations and runs that called
+# notify work as before; CRON_QUIET_JOBS still drops successes but never a run that needs the owner.
 # With the switch off nothing changes.
 import hashlib
 import re
@@ -152,26 +155,18 @@ def cron_silent(body):
     return any(_SILENT_LINE.fullmatch(c) for c in (body.strip(), lines[0], lines[-1]))
 
 
-_FAIL_WORDS = re.compile(r"\b(failed|failure|failures|error|errors|stale|not_started)\b")
-_NEEDS_WORDS = re.compile(r"\b(needs you|needs your \w+|requires your \w+|action required|needs review)\b")
-# A denial counts only right before the word, at most one word between ("nothing needs you", "no new errors"):
-# "No connection, backup failed" and "Couldn't log in: authentication failed" stay failures.
-_NEGATION = re.compile(r"(\b(no|not|nothing|none|never|zero|0|without|nobody)|n't)[ \t]+(\w+[ \t]+)?\Z")
-
-
-def _said(head, words):
-    """True when `head` (lower case) says one of `words` and the same sentence doesn't deny it just before
-    ("Nothing needs you today", "No action required", "0 errors")."""
-    for m in words.finditer(head):
-        if not _NEGATION.search(head[:m.start()]):
-            return True
-    return False
+# Quiet successes decide from signals, not from guessing a sentence (issue 66): words that ask for the owner
+# ("needs you", "action required") never make a run failed; only explicit signals send it to him (cron_needs_owner).
+# Failure words keep today's meaning; a reply that reports their absence ("0 errors", "no failures", "nothing
+# failed") has those phrases taken out first, so "No connection, backup failed" stays a failure.
+_QUIET_FAIL = re.compile(r"\b(failed|failure|failures|error|errors|stale|not_started)\b")
+_QUIET_CLEAN = re.compile(r"\b(no|0|zero|without)( new)? (failures?|errors?)\b|\bnothing (failed|stale)\b|"
+                          r"all monitored checks passed")
 
 
 def cron_summarize(text, job=None, quiet=False):
     """(failed, body) for a run worth telling the owner about, or None when the run is silent. `quiet` (switch
-    quiet-cron-successes): words only make a run failed when nothing denies them, and words that ask for the owner
-    ("needs you", "action required") are not a failure: cron_needs_owner sends that run to the owner."""
+    quiet-cron-successes): only failure words make a run failed; words that ask for the owner are not a failure."""
     status = (re.search(r"^\*\*Status:\*\*[ \t]*(.+)", text, re.M) or [None, ""])[1].strip()
     if any(s in status for s in ("silent", "no_change")):
         return None
@@ -196,9 +191,7 @@ def cron_summarize(text, job=None, quiet=False):
         return failed, body
     head = body[:240].lower()
     if quiet:
-        if _said(head, _FAIL_WORDS) and "all monitored checks passed" not in head:
-            failed = True
-        return failed, body
+        return failed or bool(_QUIET_FAIL.search(_QUIET_CLEAN.sub(" ", head))), body
     if re.search(r"\b(failed|failure|needs review|needs you|error|stale|not_started|action required)\b", head) and \
             not re.search(r"\b(no|0) (failures|errors)\b|all monitored checks passed", head):
         failed = True
@@ -206,24 +199,27 @@ def cron_summarize(text, job=None, quiet=False):
 
 
 _NEEDS_MARK = re.compile(r"\[\s*NEEDS[_ ](?:YOU|OWNER)\s*\][.!:]?", re.I)
+# A reply that opens with a heading asking for the owner ("Action required: renew the passport", "**Needs your
+# approval:** ..."). Only the opening counts, so nothing before it can deny it.
+_NEEDS_OPENING = re.compile(r"[*_#> \t]*(action (?:required|needed)|needs? (?:you|your \w+)|owner action|"
+                            r"your (?:approval|decision|signature) (?:is )?needed)\b", re.I)
 
 
 def cron_needs_owner(raw, body):
-    """(needs, body without the marker): the run says the owner must act. Its reply opens or ends with [NEEDS_YOU]
-    (or [NEEDS_OWNER]) on its own line, Hermes' status says needs_you / needs_owner, or its opening words ask for the
-    owner ("needs your approval", "Action required: ...") and nothing denies it ("Nothing needs you", "No action
-    required" stay quiet). A marker mid-sentence is just words."""
+    """(needs, body without the marker): the run itself says the owner must act. Its reply opens or ends with
+    [NEEDS_YOU] (or [NEEDS_OWNER]) on its own line, Hermes' status says needs_you / needs_owner, or the reply opens
+    with a heading that asks for him ("Action required: ..."). Words anywhere else are only words: "Nothing needs
+    you", "No action required" or a [NEEDS_YOU] mid-sentence never reach him."""
     lines = body.strip().splitlines()
     first, last = (lines[0].strip(), lines[-1].strip()) if lines else ("", "")
     status = (re.search(r"^\*\*Status:\*\*[ \t]*(.+)", raw, re.M) or [None, ""])[1].strip().lower()
-    by_status = bool(re.search(r"\bneeds[_ -](you|owner)\b", status))
     m = _NEEDS_MARK.match(first)
     if m:
         rest = (first[m.end():].strip() + "\n" + "\n".join(lines[1:])).strip()
         return True, rest or body.strip()
     if _NEEDS_MARK.fullmatch(last):
         return True, "\n".join(lines[:-1]).strip() or body.strip()
-    return by_status or _said(body[:240].lower(), _NEEDS_WORDS), body
+    return bool(re.search(r"\bneeds[_ -](you|owner)\b", status) or _NEEDS_OPENING.match(first)), body
 
 
 def _hermes_failed(raw):
@@ -244,7 +240,7 @@ def _cron_keep_read(title, message, tags):
     if isinstance(mid, str) and mid:
         try:
             inbox_mark([mid], read=True)
-        except (OSError, ValueError) as e:
+        except Exception as e:                 # it is in ntfy now: never publish it twice for a failed mark
             print("cron relay: kept %s but could not mark it read: %s" % (mid, e), flush=True)
     return True
 

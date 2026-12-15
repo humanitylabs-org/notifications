@@ -84,18 +84,20 @@ class QuietCronTests(unittest.TestCase):
         for i, r in enumerate(("Daily sweep done. Nothing needs you today.",
                                "Feeds checked, 3 new posts saved. No action required.", "All good. 0 errors.",
                                "Backups fresh; no failures, nothing stale.", "Checked mail: nothing needs your attention.",
-                               "Sweep done. Doesn't need your approval.")):
+                               "Sweep done. Doesn't need your approval.", "Inbox checked; nothing failed.",
+                               "Hourly run: no new errors. The owner needs nothing.")):
             self.add("job1", "d%d.md" % i, run_md(response=r), self.t0 + i)
         r = self.run_once()
-        self.assertEqual(self.posts, []); self.assertEqual(r["kept"], 6)
+        self.assertEqual(self.posts, []); self.assertEqual(r["kept"], 8)
 
     def test_on_real_failures_with_a_negation_earlier_stay_failures(self):
         self.on()
         for i, r in enumerate(("Couldn't log in to the bank: authentication failed",
-                               "No connection, backup failed", "Sync not completed: 3 errors")):
+                               "No connection, backup failed", "Sync not completed: 3 errors",
+                               "0 errors on mail, but the backup failed", "Feed is stale since Monday")):
             self.add("job1", "f%d.md" % i, run_md(response=r), self.t0 + i)
         self.run_once()
-        self.assertEqual([(p[0], p[2]) for p in self.posts], [("Failed: Hourly check", 4)] * 3)
+        self.assertEqual([(p[0], p[2]) for p in self.posts], [("Failed: Hourly check", 4)] * 5)
 
     def test_on_a_quiet_job_that_needs_the_owner_still_reaches_him(self):
         self.on()
@@ -106,14 +108,17 @@ class QuietCronTests(unittest.TestCase):
         self.assertEqual([(p[0], p[2]) for p in self.posts], [("Morning briefing", 4)] * 2)
         self.assertEqual(self.kept, [])
 
-    def test_on_words_that_ask_for_the_owner_reach_him(self):
+    def test_on_only_explicit_signals_reach_the_owner(self):
+        # An opening heading asks for him; words elsewhere are not guessed at (the Rethink of issue 66).
         self.on()
         self.add("job1", "a.md", run_md(response="Action required: renew the domain before Friday."), self.t0)
-        self.add("job1", "b.md", run_md(response="The lease needs your signature today."), self.t0 + 1)
+        self.add("job1", "b.md", run_md(response="**Needs your approval:** the 40 EUR invoice."), self.t0 + 1)
         self.add("job1", "c.md", run_md(response="Backup failed: disk full."), self.t0 + 2)
+        self.add("job1", "d.md", run_md(response="Swept mail. Nobody said action required or needs you."), self.t0 + 3)
         self.run_once()
-        self.assertEqual([(p[0], p[2]) for p in self.posts],
-                         [("Hourly check", 4), ("Hourly check", 4), ("Failed: Hourly check", 4)])
+        self.assertEqual([(p[0], p[2], p[3][1]) for p in self.posts],
+                         [("Hourly check", 4, "bell"), ("Hourly check", 4, "bell"), ("Failed: Hourly check", 4, "warning")])
+        self.assertEqual(len(self.kept), 1)
 
     def test_on_denied_words_never_reach_the_responder_lane(self):
         (self.cron / "jobs.json").write_text(json.dumps({"jobs": [{"id": "job1", "name": "Daily sweep"},
