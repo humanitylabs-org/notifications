@@ -70,6 +70,30 @@ class RelayTests(unittest.TestCase):
             self.add("job1", f"s{i}.md", run_md(response=r), self.t0 + i)
         self.assertEqual(self.run_once()["sent"], 0); self.assertEqual(self.posts, [])
 
+    def hermes_doc(self, response, prompt="Check the meter.\n\n---\n\n## Script Output\n\nmeter 1234"):
+        # Hermes' own run document (cron/scheduler.py run_job): framed prompt, then the framed response.
+        return ("# Cron Job: Backup check\n\n**Job ID:** job1\n**Run Time:** 2026-12-15 04:00:00\n**Schedule:** every 1h\n\n"
+                "**Prompt Characters:** %d\n## Prompt\n\n%s\n\n**Response Characters:** %d\n## Response\n\n%s\n"
+                % (len(prompt), prompt, len(response), response))
+
+    def test_empty_agent_turn_posts_nothing(self):
+        # Issue 65: Hermes logs an empty turn as "(No response generated)" and delivers nothing; nor may the inbox.
+        for i, r in enumerate(("(No response generated)", "", "  (No response generated)  \n", "\n\n")):
+            self.add("job1", f"e{i}.md", self.hermes_doc(r), self.t0 + i)
+        self.assertEqual(self.run_once(), {"sent": 0, "skipped": 4}); self.assertEqual(self.posts, [])
+        self.add("job1", "real.md", self.hermes_doc("Meter reading 1234 kWh."), self.t0 + 10)
+        self.assertEqual(self.run_once()["sent"], 1)
+        self.assertEqual(self.posts[0][1].split("\n\n")[0], "Meter reading 1234 kWh.")
+
+    def test_failed_run_with_empty_reply_still_alerts(self):
+        for i, r in enumerate(("", "(No response generated)")):
+            self.add("job1", f"f{i}.md", run_md(status="failed", response="x").replace("x", r), self.t0 + i * 600)
+        self.run_once()
+        self.assertEqual([(t, m.split("\n\n")[0]) for t, m, _, _ in self.posts], [("Failed: Backup check", "The job failed.")])
+        self.add("job1", "g.md", self.hermes_doc("").replace("**Job ID:**", "## Error\n\n```\nboom\n```\n\n**Job ID:**"), self.t0 + 1200)
+        self.run_once()
+        self.assertEqual(self.posts[-1][:2][0], "Failed: Backup check"); self.assertIn("boom", self.posts[-1][1])
+
     def test_marker_mid_sentence_still_posts(self):
         self.add("job1", "m.md", run_md(response="Buyer asked whether to stay [SILENT] on price; reply drafted."), self.t0)
         self.assertEqual(self.run_once()["sent"], 1)

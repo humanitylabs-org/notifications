@@ -122,6 +122,9 @@ def _section(text, name):
 
 
 _SILENT_LINE = re.compile(r"\[?\s*(SILENT|NO[_ ]REPLY|NO[_ ]CHANGE)\s*\]?[.!]?", re.I)
+# Hermes writes this placeholder as the Response of an empty agent turn (cron/scheduler.py run_job: an empty
+# final reply, or the "No reply" explainer it suppressed) and delivers nothing for it (issue 65).
+_EMPTY_TURN = "(no response generated)"
 
 
 def cron_silent(body):
@@ -129,7 +132,7 @@ def cron_silent(body):
     the whole answer, on its own first or last line, or opening it as "[SILENT] ...". Agents often add a short note
     before it ("Already logged.\n\n[SILENT]"); Hermes delivers nothing then, so neither may the inbox."""
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
-    if not lines:
+    if not lines or body.strip().lower() == _EMPTY_TURN:
         return True
     if body.upper().startswith(("[SILENT]", "[NO_REPLY]", "[NO REPLY]")):
         return True
@@ -147,8 +150,13 @@ def cron_summarize(text, job=None):
         body = err.strip("`\n ") or "The job failed."
     else:
         resp = _section(text, "Response")
-        body = resp or _section(text, "Script Output")
-        if not body:
+        has_resp = re.search(r"^## Response%s" % _EOL, text, re.M)
+        # An empty Response section is the agent's (empty) answer: never fall back to the prompt (issue 65).
+        if has_resp:                      # a failed run never goes quiet for having no reply
+            body = "The job failed." if failed and resp.lower() in ("", _EMPTY_TURN) else resp
+        else:
+            body = _section(text, "Script Output")
+        if not body and not has_resp:
             parts = re.split(r"^---%s" % _EOL, text, maxsplit=1, flags=re.M)
             body = parts[1] if len(parts) > 1 else text.split(status, 1)[-1] if status else ""
     body = body.strip()
