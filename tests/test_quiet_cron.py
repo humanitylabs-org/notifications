@@ -78,6 +78,40 @@ class QuietCronTests(unittest.TestCase):
                           ("Hourly check", 4, "Sign the lease today.")])
         self.assertTrue(all("bell" in p[3] for p in self.posts)); self.assertEqual(self.kept, [])
 
+    def test_on_denied_words_are_kept_not_failed(self):
+        # The tester's receipt: these came in as "Failed: ..." (and with a responder, escalated as "Still failing").
+        self.on()
+        for i, r in enumerate(("Daily sweep done. Nothing needs you today.",
+                               "Feeds checked, 3 new posts saved. No action required.", "All good. 0 errors.",
+                               "Backups fresh; no failures, nothing stale.", "Checked mail: nothing needs your attention.",
+                               "Sweep done. Doesn't need your approval.")):
+            self.add("job1", "d%d.md" % i, run_md(response=r), self.t0 + i)
+        r = self.run_once()
+        self.assertEqual(self.posts, []); self.assertEqual(r["kept"], 6)
+
+    def test_on_words_that_ask_for_the_owner_reach_him(self):
+        self.on()
+        self.add("job1", "a.md", run_md(response="Action required: renew the domain before Friday."), self.t0)
+        self.add("job1", "b.md", run_md(response="The lease needs your signature today."), self.t0 + 1)
+        self.add("job1", "c.md", run_md(response="Backup failed: disk full."), self.t0 + 2)
+        self.run_once()
+        self.assertEqual([(p[0], p[2]) for p in self.posts],
+                         [("Hourly check", 4), ("Hourly check", 4), ("Failed: Hourly check", 4)])
+
+    def test_on_denied_words_never_reach_the_responder_lane(self):
+        (self.cron / "jobs.json").write_text(json.dumps({"jobs": [{"id": "job1", "name": "Daily sweep"},
+                                                                  {"id": "resp", "name": "Failure responder"}]}))
+        self.on()
+        self.add("job1", "a.md", run_md(response="Daily sweep done. Nothing needs you today."), self.t0)
+        self.run_once()
+        self.assertEqual(json.loads((self.root / "cron-failures.json").read_text()), {})
+        self.assertEqual((self.posts, len(self.kept)), ([], 1))
+
+    def test_off_keyword_rule_is_unchanged(self):
+        R = self.ns
+        self.assertTrue(R["cron_summarize"](run_md(response="Daily sweep done. Nothing needs you today."))[0])
+        self.assertFalse(R["cron_summarize"](run_md(response="Daily sweep done. Nothing needs you today."), quiet=True)[0])
+
     def test_on_marker_mid_sentence_is_just_words(self):
         self.on()
         self.add("job1", "a.md", run_md(response="Checked; nobody wrote [NEEDS_YOU] anywhere today."), self.t0)
