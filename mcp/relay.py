@@ -5,6 +5,8 @@
 # - silent runs ([SILENT], "no change") post nothing;
 # - an identical failure alerts once, then at most once a day while it keeps failing; a changed error, or a
 #   failure that comes back after a success, alerts at once;
+# - a successful run arrives already read (tag HISTORY_TAG, kept as history, never counted as unread) unless the
+#   run says it needs the owner (a failure, "needs you", "action required", [CRON_FAILURE]) (issue 65);
 # - dated outcomes are never merged (numbers and dates are kept), so each daily report is its own item;
 # - jobs listed in CRON_QUIET_JOBS (ids or names) never post a success (an app badge covers them); their
 #   failures still alert;
@@ -334,7 +336,8 @@ def cron_relay_once(cron_dir=None, state_path=None, post=None, now=None):
             when = time.strftime("%d %b %H:%M UTC", time.gmtime(mt))
             try:
                 ok = post(("Failed: " if failed else "") + str(name), "%s\n\n%s" % (body, when),
-                          4 if failed or responder else 2, ["cron", "warning" if failed or responder else "clock"] + _app_tags(job, name))
+                          4 if failed or responder else 2, ["cron", "warning" if failed or responder else "clock"] + _app_tags(job, name)
+                          + ([] if failed or responder else [HISTORY_TAG]))
             except OSError:
                 ok = False
             if not ok:

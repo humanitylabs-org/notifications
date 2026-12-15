@@ -85,6 +85,27 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(self.run_once()["sent"], 1)
         self.assertEqual(self.posts[0][1].split("\n\n")[0], "Meter reading 1234 kWh.")
 
+    def test_success_arrives_read_unless_it_needs_the_owner(self):
+        # Issue 65: a success is kept as read history; a failure or a "needs you" reply is a new unread item.
+        self.add("job1", "ok.md", self.hermes_doc("Hourly run finished: nothing needs James. Nothing needed from you."), self.t0)
+        self.add("job1", "need.md", self.hermes_doc("The card expired: needs you to approve the renewal."), self.t0 + 1)
+        self.add("job1", "bad.md", run_md(status="error", error="disk full"), self.t0 + 2)
+        self.run_once()
+        tags = {m[:12]: t for _, m, _, t in self.posts}
+        self.assertIn("history", tags["Hourly run f"])
+        self.assertNotIn("history", tags["The card exp"]); self.assertNotIn("history", tags["disk full\n\n1"])
+        ns = self.ns
+        msgs = [{"id": "a%d" % i, "time": i, "title": t, "message": m, "priority": pr, "tags": tg}
+                for i, (t, m, pr, tg) in enumerate(self.posts)]
+        ns["_messages"] = lambda since="all": list(msgs)
+        ns["STATE_FILE"] = str(self.root / "inbox.json")
+        items = {i["message"][:12]: i for i in ns["inbox_items"]()["items"]}
+        self.assertTrue(items["Hourly run f"]["read"])
+        self.assertFalse(items["The card exp"]["read"]); self.assertFalse(items["disk full\n\n1"]["read"])
+        self.assertEqual(ns["inbox_items"]()["counts"]["unread"], 2)
+        ns["inbox_mark"](["a0"], read=False)            # the owner can still mark it unread
+        self.assertEqual(ns["inbox_items"]()["counts"]["unread"], 3)
+
     def test_failed_run_with_empty_reply_still_alerts(self):
         for i, r in enumerate(("", "(No response generated)")):
             self.add("job1", f"f{i}.md", run_md(status="failed", response="x").replace("x", r), self.t0 + i * 600)
@@ -240,8 +261,8 @@ class RelayTests(unittest.TestCase):
         self.add("morning", "2026-10-24_02-00-00.md", run_md(status="failed", error="boom"), self.t0)
         ns["cron_relay_once"](str(self.cron), self.state, self.post, time.time())
         tags = {p[0]: p[3] for p in self.posts}
-        self.assertEqual(tags["Backup check"], ["cron", "clock", "app:backup"])
-        self.assertEqual(tags["Demo"], ["cron", "clock"])                       # unlisted: the agent's own
+        self.assertEqual(tags["Backup check"], ["cron", "clock", "app:backup", "history"])
+        self.assertEqual(tags["Demo"], ["cron", "clock", "history"])                       # unlisted: the agent's own
         self.assertEqual(tags["Failed: Morning briefing"], ["cron", "warning", "app:morning-report"])  # by name
 
     def test_escalation_keeps_the_app_tag(self):
