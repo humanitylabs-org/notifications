@@ -25,7 +25,6 @@
 import base64
 import hmac
 import secrets
-import stat
 
 PUSH_KEYS = os.environ.get("PUSH_KEYS", os.path.join(os.path.dirname(STATE_FILE) or "/data", "push-keys.json"))
 PUSH_PAIR = INBOX + "api/phone/pair"
@@ -167,7 +166,6 @@ def _save_push_keys(data):
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(data, f)
-    os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
     os.replace(tmp, PUSH_KEYS)
 
 
@@ -222,6 +220,8 @@ def push_pair_route(method, path, query, headers, body):
         return _json(405, {"error": "POST to pair this phone"})
     if not phone_reader_ok(headers):
         return _json(403, {"error": "pair from the owner's own device"})
+    if not headers.get("content-type", "").startswith("application/json"):    # a form on another site can't send this
+        return _json(415, {"error": "send application/json"})
     try:
         req = json.loads(body or b"{}")
     except ValueError:

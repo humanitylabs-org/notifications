@@ -3,7 +3,7 @@
 AES-256-GCM (the container has no crypto library, so push_seal.py has its own) against the NIST GCM test vectors;
 the payload handed to a push service holds no readable preview and opens to the real one with the paired keys; a
 missing key or a broken key gives the content-free alert; nonces never repeat over many sends; pairing is the owner's
-own device only, keys are kept 0600, and the real endpoint answers over a socket.
+own device only (and only as JSON, so a page on another site can't pair), and keys are kept 0600.
 """
 import base64
 import json
@@ -25,7 +25,7 @@ def seal_ns(tmp):
 
 
 H = bytes.fromhex
-OWNER = {"tailscale-user-login": "owner@example.com", ":peer": ""}
+OWNER = {"tailscale-user-login": "owner@example.com", ":peer": "", "content-type": "application/json"}
 
 
 class Vectors(unittest.TestCase):
@@ -137,6 +137,9 @@ class Pairing(unittest.TestCase):
         self.assertIn("wz", self.ns["outside_push_payload"](a["install"], {"title": "x"}))
 
     def test_only_the_owner_device_may_pair(self):
+        plain = {k: v for k, v in OWNER.items() if k != "content-type"}       # a cross-site form post (text/plain)
+        self.assertEqual(self.call(dict(plain, **{"content-type": "text/plain"}))[0], 415)
+        self.assertEqual(self.call(plain)[0], 415)
         self.assertEqual(self.call({":peer": ""})[0], 403)                 # no Tailscale identity
         self.ns["peer_name"] = lambda ip: "wizard-mail.wizard-link-mail--notifications"
         self.assertEqual(self.call(dict(OWNER, **{":peer": "172.18.0.5"}))[0], 403)   # another app's container
