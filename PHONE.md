@@ -92,3 +92,33 @@ event: inbox   data: {"type":"inbox","id":"<item id>","time":<s>}   a new item: 
 
 Tests: `python -m unittest tests.test_phone` (diff rules, routes, catch-up, sender/reader identity, the real SSE
 endpoint on a socket).
+
+## Sealed previews for outside push services (wizard-ux issue 3063)
+
+The Android app needs none of this: it reads the box over Tailscale. Anything that must reach a phone through an
+outside push service (Apple APNs for the iPhone app, Google FCM if Android ever uses it) is built only by
+`outside_push_payload(install, item)` (`mcp/push_seal.py`), so Apple or Google never carry a readable word.
+
+```
+POST /notifications/api/phone/pair   {"name": "iPhone"}        (the owner's own device, same gate as the stream)
+→ 200 {"pair": 1, "seal": "aes-256-gcm/1", "install": "<random id>", "install_key": "<b64 32 bytes>",
+       "preview_key": "<b64 32 bytes>"}
+```
+
+The phone keeps the answer in its secure storage (iOS Keychain); the box keeps it in `push-keys.json` beside the
+inbox state, mode 0600 (at most 20 pairings, the oldest goes first). No restart.
+
+What the push service gets (wire format `wizard-push/1`):
+
+```
+{"aps": {"alert": {"title": "Wizard", "body": "New message"}, "sound": "default", "mutable-content": 1,
+         "thread-id": "<hmac>"},
+ "wz": {"v": 1, "i": "<install>", "n": "<b64 12-byte nonce>", "c": "<b64 ciphertext + 16-byte tag>", "t": "<hmac>"}}
+```
+
+- `c` is AES-256-GCM under `preview_key`, a fresh random nonce `n` per notification, associated data
+  `wizard-push/1|<install>`; it opens to `{"title", "body", "app"}`.
+- `thread-id` = HMAC-SHA256(install_key, app) and `t` = HMAC-SHA256(install_key, "<app>/<item key>"), first 32 hex
+  characters: grouping and replacing work without a name in clear.
+- The phone opens `wz` before showing it (iOS: Notification Service Extension, `mutable-content`). If it can't, the
+  generic alert shows. With no key for the install, or any error while sealing, the box sends only the generic alert.
